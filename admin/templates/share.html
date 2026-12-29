@@ -2,7 +2,7 @@
 {% set page = "share" %}
 {% block title %}{{ file.name }}{% endblock %}
 {% block head_extra %}
-  <script defer src="/static/js/web.js?v=4"></script>
+  <script defer src="/static/js/web.js?v=5"></script>
 {% endblock %}
 {% block content %}
   <section class="panel share-card">
@@ -14,7 +14,7 @@
           <span>Dung lượng: <strong>{{ size_human }}</strong></span>
           <span>Lượt tải: <strong>{{ file.downloads }}</strong></span>
           {% if file.expires_at %}
-            <span class="expiring">Hết hạn sau: <strong id="expiry-countdown" data-expires="{{ file.expires_at.isoformat() }}">{{ file.expires_at.strftime('%d %b %Y %H:%M UTC') }}</strong></span>
+            <span class="expiring">Hết hạn sau: <strong id="expiry-countdown" data-expires="{{ file.expires_at.isoformat() }}">{{ file.expires_at.strftime('%d/%m/%Y %H:%M UTC') }}</strong></span>
           {% else %}
             <span class="active">Thời hạn: <strong>Không hết hạn</strong></span>
           {% endif %}
@@ -42,20 +42,20 @@
 
     <div class="share-actions">
       <a href="{{ download_url }}" class="primary btn-lg">Tải xuống trực tiếp ({{ size_human }})</a>
-      <button type="button" class="btn-outline copy-btn" data-copy="{{ download_url }}">Sao chép Direct Link</button>
-      <button type="button" class="btn-outline copy-btn" data-copy="{{ share_url }}">Sao chép link trang này</button>
+      <button type="button" class="btn-outline copy-btn" data-copy="{{ download_url }}">Sao chép link tải trực tiếp</button>
+      <button type="button" class="btn-outline copy-btn" data-copy="{{ share_url }}">Sao chép link trang chia sẻ</button>
     </div>
 
     <div class="link-box">
-      <label for="direct-link-input">Direct Download URL (hỗ trợ IDM / HTTP Range 206)</label>
+      <label for="direct-link-input">Đường dẫn tải trực tiếp (hỗ trợ IDM / tải nhiều luồng)</label>
       <div class="link-row">
         <input id="direct-link-input" type="text" readonly value="{{ download_url }}">
-        <button type="button" class="primary copy-btn" data-copy="{{ download_url }}">Copy</button>
+        <button type="button" class="primary copy-btn" data-copy="{{ download_url }}">Sao chép</button>
       </div>
     </div>
   </section>
 
   <div class="back-row">
-    <a href="/">← Tải lên tệp mới</a>
+    <a href="/">← Tải lên tệp mới trên TeleDrive</a>
   </div>
 {% endblock %}

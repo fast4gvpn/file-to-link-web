@@ -12,18 +12,20 @@
 
 import asyncio
 import logging
+import math
 import mimetypes
 import os
 import re
 import shutil
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Optional
+from typing import Any, Optional
 from urllib.parse import quote
 
-from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi import APIRouter, Body, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.templating import Jinja2Templates
 from starlette.background import BackgroundTask
@@ -52,12 +54,18 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 templates = Jinja2Templates(directory=os.path.join(BASE_DIR, "admin", "templates"))
 
 MIB = 1024 * 1024
-CHUNK_SIZE = 1024 * 1024  # 1 MiB streaming chunks
+STREAM_CHUNK_SIZE = 1024 * 1024  # 1 MiB
+DEFAULT_CLIENT_CHUNK_SIZE = 8 * MIB  # 8 MiB per chunk (safe for Cloudflare/Render & S3 >= 5 MiB)
+MAX_S3_PARTS = 9500
 
 IMAGE_EXTS = {"png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "avif"}
 VIDEO_EXTS = {"mp4", "webm", "mov", "m4v", "ogv"}
 AUDIO_EXTS = {"mp3", "wav", "ogg", "m4a", "flac", "aac", "opus"}
 PDF_EXTS = {"pdf"}
+
+# Active chunked upload sessions (single-worker FastAPI)
+_UPLOAD_SESSIONS: dict[str, dict[str, Any]] = {}
+_SESSION_LOCK = asyncio.Lock()
 
 
 def safe_filename(name: str) -> str:
@@ -114,6 +122,40 @@ def serialize_file(row: dict, base_url: str) -> dict:
         "download_url": f"{base_url}/file/{file_id}",
         "share_url": f"{base_url}/f/{file_id}",
     }
+
+
+def _compute_chunk_size(total_size: int) -> int:
+    if total_size <= 0:
+        return DEFAULT_CLIENT_CHUNK_SIZE
+    needed = math.ceil(total_size / MAX_S3_PARTS)
+    if needed <= DEFAULT_CLIENT_CHUNK_SIZE:
+        return DEFAULT_CLIENT_CHUNK_SIZE
+    # Round up to whole MiB
+    return int(math.ceil(needed / MIB) * MIB)
+
+
+async def _abort_session(session: dict[str, Any]):
+    try:
+        if session["backend"] == "local":
+            Path(session["temp_path"]).unlink(missing_ok=True)
+        elif session.get("multipart_id") and s3 is not None:
+            await asyncio.to_thread(
+                s3.abort_multipart_upload,
+                Bucket=AWS_S3_BUCKET_NAME,
+                Key=session["stored_path"],
+                UploadId=session["multipart_id"],
+            )
+    except Exception:
+        logging.exception("Failed to clean aborted upload session")
+
+
+async def _prune_stale_sessions():
+    cutoff = time.monotonic() - 24 * 3600
+    stale_ids = [sid for sid, s in _UPLOAD_SESSIONS.items() if s.get("updated_at", 0) < cutoff]
+    for sid in stale_ids:
+        sess = _UPLOAD_SESSIONS.pop(sid, None)
+        if sess:
+            await _abort_session(sess)
 
 
 async def count_download(ip: str, file_id: str):
@@ -186,9 +228,9 @@ async def share_page(file_id: str, request: Request):
         file_id,
     )
     if not row:
-        raise HTTPException(404, "File not found")
+        raise HTTPException(404, "Không tìm thấy tệp hoặc liên kết đã hết hạn.")
     if row["storage_target"] != STORAGE_TARGET:
-        raise HTTPException(503, "This file is offline. Ask the sender to upload it again.")
+        raise HTTPException(503, "Tệp này đang ngoại tuyến. Vui lòng tải lên lại và chia sẻ liên kết mới.")
 
     base_url = get_public_base(request)
     preview_kind, mime_type = detect_preview_kind(row["name"])
@@ -215,6 +257,220 @@ async def share_page(file_id: str, request: Request):
     )
 
 
+# ============================================================
+# Chunked Upload API (Unlimited file size, streaming to disk/S3)
+# ============================================================
+
+
+@router.post("/api/upload/init")
+async def init_chunked_upload(request: Request, payload: dict[str, Any] = Body(...)):
+    if not WEB_UPLOAD_ENABLED:
+        raise HTTPException(403, "Tính năng tải lên qua web hiện đang bị tắt.")
+
+    filename = safe_filename(str(payload.get("filename") or ""))
+    try:
+        total_size = int(payload.get("size") or 0)
+        ttl = int(payload.get("ttl") or 0)
+    except (TypeError, ValueError):
+        raise HTTPException(400, "Tham số dung lượng hoặc thời hạn không hợp lệ.")
+
+    if total_size <= 0:
+        raise HTTPException(400, "Không thể tải lên tệp rỗng (0 byte).")
+    if ttl < 0 or ttl > 365 * 86400:
+        raise HTTPException(400, "Thời gian hết hạn (TTL) không hợp lệ.")
+    if MAX_FILE_MB is not None and total_size > MAX_FILE_MB * MIB:
+        raise HTTPException(413, f"Tệp vượt quá giới hạn cho phép ({MAX_FILE_MB} MB).")
+
+    file_id = uuid.uuid4().hex
+    if not filename:
+        filename = f"{file_id}.bin"
+
+    upload_id = uuid.uuid4().hex
+    key = uuid.uuid4().hex
+    chunk_size = _compute_chunk_size(total_size)
+
+    session: dict[str, Any] = {
+        "upload_id": upload_id,
+        "file_id": file_id,
+        "name": filename,
+        "expected_size": total_size,
+        "received_bytes": 0,
+        "ttl": ttl,
+        "backend": STORAGE_BACKEND,
+        "chunk_size": chunk_size,
+        "parts": {},
+        "lock": asyncio.Lock(),
+        "updated_at": time.monotonic(),
+    }
+
+    if STORAGE_BACKEND == "local":
+        UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+        if MIN_FREE_DISK_MB > 0:
+            free_bytes = shutil.disk_usage(UPLOAD_DIR).free
+            if free_bytes < MIN_FREE_DISK_MB * MIB:
+                raise HTTPException(507, "Dung lượng ổ đĩa máy chủ đã đầy.")
+        temp_path = str(UPLOAD_DIR / f"{TEMP_PREFIX}{upload_id}.part")
+        stored_path = str(UPLOAD_DIR / key)
+        Path(temp_path).touch()
+        session["temp_path"] = temp_path
+        session["stored_path"] = stored_path
+    else:
+        resp = await asyncio.to_thread(
+            s3.create_multipart_upload,
+            Bucket=AWS_S3_BUCKET_NAME,
+            Key=key,
+        )
+        session["stored_path"] = key
+        session["multipart_id"] = resp["UploadId"]
+
+    async with _SESSION_LOCK:
+        await _prune_stale_sessions()
+        _UPLOAD_SESSIONS[upload_id] = session
+
+    return {
+        "upload_id": upload_id,
+        "file_id": file_id,
+        "chunk_size": chunk_size,
+        "total_chunks": max(1, math.ceil(total_size / chunk_size)),
+    }
+
+
+@router.post("/api/upload/chunk/{upload_id}")
+async def upload_chunk(
+    upload_id: str,
+    request: Request,
+    part_number: int = Query(..., ge=1),
+):
+    session = _UPLOAD_SESSIONS.get(upload_id)
+    if not session:
+        raise HTTPException(404, "Phiên tải lên không tồn tại hoặc đã hết hạn.")
+
+    data = await request.body()
+    if not data:
+        raise HTTPException(400, "Dữ liệu phân mảnh bị trống.")
+
+    async with session["lock"]:
+        session["updated_at"] = time.monotonic()
+        if session["backend"] == "local":
+            offset = (part_number - 1) * session["chunk_size"]
+
+            def _write_part():
+                with open(session["temp_path"], "r+b") as fh:
+                    fh.seek(offset)
+                    fh.write(data)
+
+            await asyncio.to_thread(_write_part)
+            prev_len = session["parts"].get(part_number, 0)
+            session["parts"][part_number] = len(data)
+            session["received_bytes"] += len(data) - prev_len
+        else:
+            resp = await asyncio.to_thread(
+                s3.upload_part,
+                Bucket=AWS_S3_BUCKET_NAME,
+                Key=session["stored_path"],
+                PartNumber=part_number,
+                UploadId=session["multipart_id"],
+                Body=data,
+            )
+            prev = session["parts"].get(part_number)
+            prev_len = prev["size"] if prev else 0
+            session["parts"][part_number] = {"etag": resp["ETag"], "size": len(data)}
+            session["received_bytes"] += len(data) - prev_len
+
+    return {
+        "ok": True,
+        "part_number": part_number,
+        "received_bytes": session["received_bytes"],
+    }
+
+
+@router.post("/api/upload/complete/{upload_id}")
+async def complete_chunked_upload(upload_id: str, request: Request):
+    session = _UPLOAD_SESSIONS.get(upload_id)
+    if not session:
+        raise HTTPException(404, "Phiên tải lên không tồn tại hoặc đã hoàn tất.")
+
+    async with session["lock"]:
+        if not session["parts"]:
+            raise HTTPException(400, "Chưa nhận được dữ liệu tệp.")
+
+        if session["backend"] == "local":
+            temp_path = Path(session["temp_path"])
+            if not temp_path.is_file():
+                raise HTTPException(404, "Không tìm thấy tệp tạm trên máy chủ.")
+            total_size = temp_path.stat().st_size
+            await asyncio.to_thread(os.replace, temp_path, session["stored_path"])
+        else:
+            ordered_parts = [
+                {"PartNumber": num, "ETag": info["etag"]}
+                for num, info in sorted(session["parts"].items())
+            ]
+            await asyncio.to_thread(
+                s3.complete_multipart_upload,
+                Bucket=AWS_S3_BUCKET_NAME,
+                Key=session["stored_path"],
+                UploadId=session["multipart_id"],
+                MultipartUpload={"Parts": ordered_parts},
+            )
+            total_size = session["received_bytes"]
+
+        ttl = session["ttl"]
+        expires_at = datetime.now(timezone.utc) + timedelta(seconds=ttl) if ttl > 0 else None
+        created_at = datetime.now(timezone.utc)
+
+        try:
+            await Database.pool.execute(
+                """
+                INSERT INTO files (file_id, path, backend, storage_target, name, file_size, expires_at, created_at)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                """,
+                session["file_id"],
+                session["stored_path"],
+                session["backend"],
+                STORAGE_TARGET,
+                session["name"],
+                total_size,
+                expires_at,
+                created_at,
+            )
+        except Exception:
+            if session["backend"] == "local":
+                Path(session["stored_path"]).unlink(missing_ok=True)
+            raise
+        finally:
+            _UPLOAD_SESSIONS.pop(upload_id, None)
+
+    base_url = get_public_base(request)
+    return JSONResponse(
+        {
+            "file_id": session["file_id"],
+            "name": session["name"],
+            "file_size": total_size,
+            "size_human": format_bytes(total_size),
+            "downloads": 0,
+            "ttl": ttl,
+            "expires_at": expires_at.isoformat() if expires_at else None,
+            "created_at": created_at.isoformat(),
+            "download_url": f"{base_url}/file/{session['file_id']}",
+            "share_url": f"{base_url}/f/{session['file_id']}",
+        },
+        status_code=201,
+    )
+
+
+@router.delete("/api/upload/{upload_id}")
+async def cancel_chunked_upload(upload_id: str):
+    session = _UPLOAD_SESSIONS.pop(upload_id, None)
+    if session:
+        await _abort_session(session)
+    return {"ok": True}
+
+
+# ============================================================
+# Standard Single-Request Upload API (for direct API / scripts)
+# ============================================================
+
+
 @router.post("/api/upload")
 async def upload_file_web(
     request: Request,
@@ -222,19 +478,20 @@ async def upload_file_web(
     ttl: int = Form(0),
 ):
     if not WEB_UPLOAD_ENABLED:
-        raise HTTPException(403, "Web uploads are disabled on this server.")
+        raise HTTPException(403, "Tính năng tải lên qua web hiện đang bị tắt.")
 
     ip = client_ip(request)
-    if await limited(f"rate:upload:{ip}", max(10, GLOBAL_RATE_LIMIT_REQUESTS // 2), GLOBAL_RATE_LIMIT_WINDOW):
-        raise HTTPException(429, "Too many upload requests. Please try again shortly.")
+    if await limited(f"rate:upload:{ip}", max(20, GLOBAL_RATE_LIMIT_REQUESTS // 2), GLOBAL_RATE_LIMIT_WINDOW):
+        raise HTTPException(429, "Quá nhiều yêu cầu tải lên. Vui lòng thử lại sau ít giây.")
 
     if ttl < 0 or ttl > 365 * 86400:
-        raise HTTPException(400, "Invalid TTL value.")
+        raise HTTPException(400, "Thời gian hết hạn (TTL) không hợp lệ.")
 
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-    free_bytes = shutil.disk_usage(UPLOAD_DIR).free
-    if free_bytes < MIN_FREE_DISK_MB * MIB:
-        raise HTTPException(507, "Server storage is low. Please try again later.")
+    if MIN_FREE_DISK_MB > 0:
+        free_bytes = shutil.disk_usage(UPLOAD_DIR).free
+        if free_bytes < MIN_FREE_DISK_MB * MIB:
+            raise HTTPException(507, "Dung lượng ổ đĩa máy chủ đã đầy.")
 
     file_id = uuid.uuid4().hex
     original_name = safe_filename(file.filename or "") or f"{file_id}.bin"
@@ -249,21 +506,21 @@ async def upload_file_web(
         try:
             with open(temp_path, "wb") as out:
                 while True:
-                    chunk = await file.read(CHUNK_SIZE)
+                    chunk = await file.read(STREAM_CHUNK_SIZE)
                     if not chunk:
                         break
                     total_size += len(chunk)
                     if max_bytes is not None and total_size > max_bytes:
                         raise HTTPException(
                             413,
-                            f"File exceeds maximum allowed size of {MAX_FILE_MB} MB.",
+                            f"Tệp vượt quá giới hạn cho phép ({MAX_FILE_MB} MB).",
                         )
                     await asyncio.to_thread(out.write, chunk)
         finally:
             await file.close()
 
         if total_size <= 0:
-            raise HTTPException(400, "Cannot upload an empty file.")
+            raise HTTPException(400, "Không thể tải lên tệp rỗng.")
 
         if STORAGE_BACKEND == "local":
             await asyncio.to_thread(os.replace, temp_path, stored_path)
@@ -337,9 +594,9 @@ async def get_file_metadata(file_id: str, request: Request):
         file_id,
     )
     if not row:
-        raise HTTPException(404, "File not found")
+        raise HTTPException(404, "Không tìm thấy tệp.")
     if row["storage_target"] != STORAGE_TARGET:
-        raise HTTPException(503, "This file is offline.")
+        raise HTTPException(503, "Tệp này đang ngoại tuyến.")
     return serialize_file(dict(row), get_public_base(request))
 
 
@@ -347,7 +604,11 @@ async def get_file_metadata(file_id: str, request: Request):
 async def get_file(file_id: str, request: Request, inline: bool = Query(False)):
     ip = client_ip(request)
     if await limited(f"rate:global:{ip}", GLOBAL_RATE_LIMIT_REQUESTS, GLOBAL_RATE_LIMIT_WINDOW):
-        raise HTTPException(429, "Rate limited", headers={"Retry-After": str(GLOBAL_RATE_LIMIT_WINDOW)})
+        raise HTTPException(
+            429,
+            "Bạn gửi yêu cầu quá nhanh. Vui lòng thử lại sau ít giây.",
+            headers={"Retry-After": str(GLOBAL_RATE_LIMIT_WINDOW)},
+        )
 
     row = await Database.pool.fetchrow(
         """SELECT path, name, storage_target FROM files
@@ -355,9 +616,9 @@ async def get_file(file_id: str, request: Request, inline: bool = Query(False)):
         file_id,
     )
     if not row:
-        raise HTTPException(404, "File not found")
+        raise HTTPException(404, "Không tìm thấy tệp.")
     if row["storage_target"] != STORAGE_TARGET:
-        raise HTTPException(503, "This file is offline. Ask the sender to upload it again and share a new link.")
+        raise HTTPException(503, "Tệp này đang ngoại tuyến. Vui lòng yêu cầu người gửi tải lên lại.")
 
     headers = {"Cache-Control": "private, no-store"}
     counter = BackgroundTask(count_download, ip, file_id)
@@ -365,7 +626,7 @@ async def get_file(file_id: str, request: Request, inline: bool = Query(False)):
 
     if STORAGE_BACKEND == "local":
         if not await asyncio.to_thread(Path(row["path"]).is_file):
-            raise HTTPException(404, "File missing")
+            raise HTTPException(404, "Tệp không còn tồn tại trên máy chủ.")
         disposition = "inline" if inline else "attachment"
         media_type = guessed_mime if inline else "application/octet-stream"
         headers["Content-Disposition"] = f"{disposition}; filename*=UTF-8''" + quote(row["name"], safe="")
@@ -388,7 +649,14 @@ class BucketResponse(StreamingResponse):
             self.body_stream.close()
 
 
-async def bucket_response(row, request, headers, counter, inline: bool = False, mime_type: str = "application/octet-stream"):
+async def bucket_response(
+    row,
+    request,
+    headers,
+    counter,
+    inline: bool = False,
+    mime_type: str = "application/octet-stream",
+):
     from botocore.exceptions import BotoCoreError, ClientError
 
     params = {"Bucket": AWS_S3_BUCKET_NAME, "Key": row["path"]}
@@ -400,12 +668,12 @@ async def bucket_response(row, request, headers, counter, inline: bool = False, 
     except ClientError as exc:
         status = exc.response["ResponseMetadata"]["HTTPStatusCode"]
         if status == 404:
-            raise HTTPException(404, "File missing") from exc
+            raise HTTPException(404, "Tệp không còn tồn tại trên kho lưu trữ.") from exc
         if status == 416:
-            raise HTTPException(416, "Range not satisfiable") from exc
-        raise HTTPException(503, "Storage unavailable") from exc
+            raise HTTPException(416, "Phạm vi byte yêu cầu không hợp lệ.") from exc
+        raise HTTPException(503, "Kho lưu trữ tạm thời không khả dụng.") from exc
     except BotoCoreError as exc:
-        raise HTTPException(503, "Storage unavailable") from exc
+        raise HTTPException(503, "Kho lưu trữ tạm thời không khả dụng.") from exc
 
     disposition = "inline" if inline else "attachment"
     headers["Content-Disposition"] = f"{disposition}; filename*=UTF-8''" + quote(row["name"], safe="")

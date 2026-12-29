@@ -1,23 +1,24 @@
 {% extends "base.html" %}
 {% set page = "home" %}
-{% block title %}File to Link{% endblock %}
+{% block title %}Chia sẻ tệp tốc độ cao{% endblock %}
 {% block head_extra %}
-  <script defer src="/static/js/web.js?v=4"></script>
+  <script defer src="/static/js/web.js?v=5"></script>
 {% endblock %}
 {% block content %}
   <div class="overview hero-overview">
     <div>
       <div class="mode-badges">
-        <span class="badge badge-web">Web Portal</span>
+        <span class="badge badge-web">TeleDrive</span>
+        <span class="badge badge-tg">Không giới hạn dung lượng</span>
         {% if telegram_enabled %}
-          <span class="badge badge-tg">Telegram Bot Connected</span>
+          <span class="badge badge-tg">Đã kết nối Bot Telegram</span>
         {% else %}
-          <span class="badge badge-muted">Standalone Web Mode</span>
+          <span class="badge badge-muted">Chế độ Web độc lập</span>
         {% endif %}
-        <span class="badge badge-muted">Storage: {{ storage_backend|upper }}</span>
+        <span class="badge badge-muted">Lưu trữ: {{ 'Đám mây S3/R2' if storage_backend == 's3' else 'Máy chủ cục bộ' }}</span>
       </div>
-      <h1>Chuyển tệp thành link tải trực tiếp</h1>
-      <p class="subtitle">Tải lên tài liệu, ảnh, video hoặc âm thanh để tạo liên kết tải trực tiếp hỗ trợ tốc độ cao (HTTP Range 206) và tự động hết hạn theo TTL.</p>
+      <h1>Lưu trữ &amp; chia sẻ tệp không giới hạn</h1>
+      <p class="subtitle">Tải lên tài liệu, ảnh, video hoặc tệp dung lượng lớn để nhận ngay liên kết tải trực tiếp tốc độ cao (hỗ trợ tải phân mảnh &amp; tiếp tục tải).</p>
     </div>
     <dl class="numbers">
       <div><dt>Tệp hoạt động</dt><dd id="stat-active">{{ stats.active_files if stats else 0 }}</dd></div>
@@ -39,14 +40,18 @@
       </div>
       <h2>Kéo thả tệp vào đây hoặc bấm để chọn tệp</h2>
       <p class="hint">
-        Hỗ trợ mọi định dạng (video, ảnh, âm thanh, ZIP, APK, PDF...)
-        {% if max_file_mb %} — Tối đa <strong>{{ max_file_mb }} MB</strong> / tệp{% endif %}
+        Hỗ trợ mọi định dạng (video, ảnh, âm thanh, ZIP, ISO, APK, PDF...) —
+        {% if max_file_mb %}
+          Tối đa <strong>{{ max_file_mb }} MB</strong> / tệp
+        {% else %}
+          <strong>Không giới hạn dung lượng</strong> (tự động chia nhỏ phân mảnh 8 MB để tải ổn định)
+        {% endif %}
       </p>
       <button type="button" id="pick-files-btn" class="primary">Chọn tệp từ thiết bị</button>
     </div>
 
     <div class="ttl-bar">
-      <span class="ttl-label">Thời gian hết hạn (TTL):</span>
+      <span class="ttl-label">Thời gian hết hạn:</span>
       <div class="ttl-pills" role="radiogroup" aria-label="Chọn thời gian hết hạn">
         <button type="button" class="pill is-active" data-ttl="0">Không hết hạn</button>
         <button type="button" class="pill" data-ttl="1800">30 phút</button>
@@ -72,7 +77,7 @@
         <p class="hint">Bấm vào tên tệp để xem trang chia sẻ &amp; phát trực tiếp, hoặc sao chép nhanh link tải.</p>
       </div>
       {% if admin_enabled %}
-        <a href="/admin/" class="btn-outline">Mở Admin Dashboard</a>
+        <a href="/admin/" class="btn-outline">Mở trang quản trị</a>
       {% endif %}
     </div>
 
@@ -93,7 +98,7 @@
                 <th scope="row">
                   <div class="filename">
                     {% set ext = f.name.rsplit('.', 1)[-1] %}
-                    <span class="extension" aria-hidden="true">{{ ext|upper if '.' in f.name and 0 < ext|length <= 4 else 'FILE' }}</span>
+                    <span class="extension" aria-hidden="true">{{ ext|upper if '.' in f.name and 0 < ext|length <= 4 else 'TỆP' }}</span>
                     <a href="/f/{{ f.file_id }}" class="file-link"><bdi>{{ f.name }}</bdi></a>
                   </div>
                 </th>
@@ -101,7 +106,7 @@
                 <td class="count">{{ f.downloads }}<span> lượt tải</span></td>
                 <td class="actions">
                   <div>
-                    <button type="button" class="copy-btn" data-copy="{{ f.download_url }}">Copy link</button>
+                    <button type="button" class="copy-btn" data-copy="{{ f.download_url }}">Sao chép</button>
                     <a href="/file/{{ f.file_id }}" class="btn-dl">Tải về</a>
                   </div>
                 </td>
@@ -110,7 +115,7 @@
           </tbody>
         </table>
       {% else %}
-        <p class="empty" id="recent-empty">Chưa có tệp nào. Hãy kéo thả tệp ở khung phía trên để tạo link tải trực tiếp đầu tiên.</p>
+        <p class="empty" id="recent-empty">Chưa có tệp nào. Hãy kéo thả tệp ở khung phía trên để tạo liên kết chia sẻ đầu tiên.</p>
       {% endif %}
     </div>
   </section>

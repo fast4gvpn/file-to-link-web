@@ -63,7 +63,12 @@ BOT_TOKEN: Optional[str] = None if _RAW_BOT_TOKEN.lower() in _PLACEHOLDER_TOKENS
 
 TELEGRAM_ENABLED: bool = bool(API_ID and API_HASH and BOT_TOKEN and _RAW_API_ID != "123456")
 
-SITE_NAME = (os.getenv("SITE_NAME") or "Telegram File Link").strip()
+_RAW_SITE_NAME = (os.getenv("SITE_NAME") or "").strip()
+SITE_NAME = (
+    "TeleDrive"
+    if not _RAW_SITE_NAME or _RAW_SITE_NAME in {"File to Link", "Telegram File Link"}
+    else _RAW_SITE_NAME
+)
 WEB_UPLOAD_ENABLED = str2bool(os.getenv("WEB_UPLOAD_ENABLED", "true"))
 
 BASE_URL = normalize_base_url(
@@ -79,7 +84,7 @@ DB_BACKEND = "postgres" if DATABASE_URL.startswith(("postgresql://", "postgres:/
 REDIS_URL = (os.getenv("REDIS_URL") or "").strip()
 REDIS_BACKEND = "redis" if REDIS_URL.startswith(("redis://", "rediss://", "unix://")) else "memory"
 
-GLOBAL_RATE_LIMIT_REQUESTS = env_int("GLOBAL_RATE_LIMIT_REQUESTS", 120)
+GLOBAL_RATE_LIMIT_REQUESTS = env_int("GLOBAL_RATE_LIMIT_REQUESTS", 300)
 GLOBAL_RATE_LIMIT_WINDOW = env_int("GLOBAL_RATE_LIMIT_WINDOW", 10)
 
 _ALLOWED_RAW = (os.getenv("ALLOWED_USER_IDS") or "").strip()
@@ -91,10 +96,16 @@ ALLOWED_USER_IDS = (
 
 ADMIN_ENABLED = str2bool(os.getenv("ADMIN_ENABLED", "true"))
 
-MAX_FILE_MB = env_int("MAX_FILE_MB", 512)
-MAX_CONCURRENT_TRANSFERS = env_int("MAX_CONCURRENT_TRANSFERS", 3)
-MAX_PENDING_UPLOADS = env_int("MAX_PENDING_UPLOADS", 6)
-MIN_FREE_DISK_MB = env_int("MIN_FREE_DISK_MB", 128)
+# Unlimited uploads by default. Only enforce MAX_FILE_MB if ENFORCE_MAX_FILE_MB=true.
+ENFORCE_MAX_FILE_MB = str2bool(os.getenv("ENFORCE_MAX_FILE_MB", "false"))
+_RAW_MAX_FILE_MB = env_int("MAX_FILE_MB", 0)
+MAX_FILE_MB: Optional[int] = (
+    _RAW_MAX_FILE_MB if (ENFORCE_MAX_FILE_MB and _RAW_MAX_FILE_MB and _RAW_MAX_FILE_MB > 0) else None
+)
+
+MAX_CONCURRENT_TRANSFERS = env_int("MAX_CONCURRENT_TRANSFERS", 5)
+MAX_PENDING_UPLOADS = env_int("MAX_PENDING_UPLOADS", 20)
+MIN_FREE_DISK_MB = env_int("MIN_FREE_DISK_MB", 0)
 
 STORAGE_BACKEND = (os.getenv("STORAGE_BACKEND") or "local").strip()
 
@@ -118,8 +129,6 @@ if MAX_CONCURRENT_TRANSFERS < 1 or GLOBAL_RATE_LIMIT_WINDOW < 1:
     raise RuntimeError("Transfer count and rate limit window must be positive")
 if min(MAX_PENDING_UPLOADS, MIN_FREE_DISK_MB, GLOBAL_RATE_LIMIT_REQUESTS) < 0:
     raise RuntimeError("Queue capacity, disk reserve and request limits cannot be negative")
-if MAX_FILE_MB is not None and MAX_FILE_MB <= 0:
-    raise RuntimeError("MAX_FILE_MB must be positive or unset")
 
 
 def session_key(value: Optional[str]) -> str:

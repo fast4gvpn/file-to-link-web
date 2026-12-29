@@ -1,29 +1,17 @@
-<!--
-Copyright 2025 Aman
-
-Licensed under the Apache License, Version 2.0 (the "License");
-you may not use this file except in compliance with the License.
-You may obtain a copy of the License at
-
-    http://www.apache.org/licenses/LICENSE-2.0
-
-Unless required by applicable law or agreed to in writing, software
-distributed under the License is distributed on an "AS IS" BASIS,
-WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
--->
+<!-- Copyright 2025 Aman. Licensed under the Apache License, Version 2.0. -->
 {% extends "base.html" %}
 {% set page = "login" %}
-{% block title %}Admin sign in{% endblock %}
+{% block title %}Đăng nhập quản trị{% endblock %}
 {% block content %}
   <section class="panel">
-    <h1>Admin sign in</h1>
+    <h1>Đăng nhập quản trị</h1>
     {% if error %}<p class="danger" role="alert">{{ error }}</p>{% endif %}
     <form method="post" action="/admin/login">
-      <label for="email">Email address</label>
-      <input id="email" type="email" name="email" autocomplete="username" required>
-      <label for="password">Password</label>
-      <input id="password" type="password" name="password" autocomplete="current-password" required>
-      <button class="primary">Sign in</button>
+      <label for="email">Địa chỉ email</label>
+      <input id="email" type="email" name="email" autocomplete="username" placeholder="admin@example.com" required>
+      <label for="password">Mật khẩu</label>
+      <input id="password" type="password" name="password" autocomplete="current-password" placeholder="Nhập mật khẩu" required>
+      <button class="primary">Đăng nhập</button>
     </form>
   </section>
 {% endblock %}

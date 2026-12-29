@@ -51,7 +51,11 @@ async def login(
 ):
     ip = client_ip(request)
     if await limited(f"rate:admin:{ip}", 10, 60):
-        raise HTTPException(429, "Too many login attempts", headers={"Retry-After": "60"})
+        raise HTTPException(
+            429,
+            "Quá nhiều lần đăng nhập thất bại. Vui lòng thử lại sau 1 phút.",
+            headers={"Retry-After": "60"},
+        )
     admin = await Database.pool.fetchrow(
         "SELECT id, password_hash FROM admins WHERE email=$1",
         email,
@@ -61,7 +65,7 @@ async def login(
         return templates.TemplateResponse(
             request,
             "login.html",
-            {"request": request, "site_name": SITE_NAME, "error": "Invalid credentials"},
+            {"request": request, "site_name": SITE_NAME, "error": "Email hoặc mật khẩu không chính xác."},
             status_code=401,
         )
 
@@ -220,7 +224,7 @@ async def delete_file(file_id: str, auth=Depends(admin_required)):
             await purge(file_id, row["path"])
         except Exception as exc:
             logging.exception("Admin deletion pending")
-            raise HTTPException(503, "Link disabled. Storage deletion will be retried.") from exc
+            raise HTTPException(503, "Đã vô hiệu hóa liên kết. Hệ thống sẽ tự thử xóa tệp trên kho lưu trữ lại sau.") from exc
 
     return RedirectResponse("/admin/", status_code=303)
 

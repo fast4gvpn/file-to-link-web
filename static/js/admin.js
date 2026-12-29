@@ -1,19 +1,10 @@
 /**
  * Copyright 2025 Aman
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * Licensed under the Apache License, Version 2.0
  */
 
 (function () {
-  const key = "admin-theme";
+  const key = "teledrive-theme";
   const btn = document.getElementById("theme-toggle");
 
   if (!btn) return;
@@ -27,7 +18,7 @@
 
   function showTheme() {
     document.documentElement.dataset.theme = theme;
-    btn.textContent = theme === "dark" ? "Light mode" : "Dark mode";
+    btn.textContent = theme === "dark" ? "Chế độ sáng" : "Chế độ tối";
     btn.hidden = false;
   }
   showTheme();
@@ -48,11 +39,16 @@
       event.preventDefault();
       return;
     }
-    status.textContent = form.method === "get" ? "Searching…" : "Submitting…";
-    form.querySelector("button").disabled = true;
+    if (status) {
+      status.textContent = form.method === "get" ? "Đang tìm kiếm..." : "Đang xử lý...";
+    }
+    const submitBtn = form.querySelector("button");
+    if (submitBtn) submitBtn.disabled = true;
   });
   window.addEventListener("pageshow", () => {
-    status.textContent = "";
-    document.querySelectorAll("form button:disabled").forEach(button => button.disabled = false);
+    if (status) status.textContent = "";
+    document.querySelectorAll("form button:disabled").forEach((button) => {
+      button.disabled = false;
+    });
   });
 })();

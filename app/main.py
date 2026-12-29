@@ -70,7 +70,8 @@ async def lifespan(app: FastAPI):
             )
         else:
             logger.info(
-                "Running in standalone Web mode (db=%s, cache=%s). Set API_ID, API_HASH, BOT_TOKEN in .env to enable Telegram Bot.",
+                "%s running in standalone Web mode (db=%s, cache=%s).",
+                SITE_NAME,
                 DB_BACKEND,
                 REDIS_BACKEND,
             )
@@ -92,6 +93,7 @@ app.include_router(file_router)
 async def health():
     return {
         "status": "ok",
+        "site": SITE_NAME,
         "mode": "web+telegram" if TELEGRAM_ENABLED else "web",
         "database": DB_BACKEND,
         "cache": REDIS_BACKEND,
@@ -130,7 +132,7 @@ async def custom_http_exception_handler(
     context = {
         "request": request,
         "site_name": SITE_NAME,
-        "title": "Error",
+        "title": "Đã xảy ra lỗi",
         "message": exc.detail,
         "hint": None,
         "back_url": "/",
@@ -138,18 +140,18 @@ async def custom_http_exception_handler(
 
     if exc.status_code == 404:
         context.update(
-            title="File Not Found",
-            message="This download link is invalid or no longer available.",
-            hint="The file may have expired or been deleted by the owner.",
+            title="Không tìm thấy tệp",
+            message="Liên kết tải xuống này không hợp lệ hoặc không còn tồn tại.",
+            hint="Tệp có thể đã hết hạn hoặc đã bị chủ sở hữu xóa.",
         )
     elif exc.status_code == 403:
         context.update(
-            title="Access Denied",
-            message="You are not allowed to access this resource.",
+            title="Truy cập bị từ chối",
+            message="Bạn không có quyền truy cập vào tài nguyên này.",
         )
     elif exc.status_code == 413:
         context.update(
-            title="File Too Large",
+            title="Tệp quá lớn",
             message=exc.detail,
         )
 

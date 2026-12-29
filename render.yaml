@@ -1,12 +1,12 @@
 services:
   - type: web
-    name: file-to-link-web
+    name: teledrive
     runtime: docker
     plan: free
     healthCheckPath: /health
     envVars:
       - key: SITE_NAME
-        value: File to Link
+        value: TeleDrive
       - key: WEB_UPLOAD_ENABLED
         value: "true"
       - key: ADMIN_ENABLED
@@ -19,5 +19,9 @@ services:
         generateValue: true
       - key: STORAGE_BACKEND
         value: local
+      - key: ENFORCE_MAX_FILE_MB
+        value: "false"
       - key: MAX_FILE_MB
-        value: "512"
+        value: "0"
+      - key: MIN_FREE_DISK_MB
+        value: "0"

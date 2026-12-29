@@ -1,43 +1,31 @@
-<!--
-Copyright 2025 Aman
-
-Licensed under the Apache License, Version 2.0 (the "License");
-you may not use this file except in compliance with the License.
-You may obtain a copy of the License at
-
-    http://www.apache.org/licenses/LICENSE-2.0
-
-Unless required by applicable law or agreed to in writing, software
-distributed under the License is distributed on an "AS IS" BASIS,
-WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
--->
+<!-- Copyright 2025 Aman. Licensed under the Apache License, Version 2.0. -->
 {% extends "base.html" %}
 {% set page = "dashboard" %}
-{% block title %}Dashboard{% endblock %}
+{% block title %}Quản trị thư viện tệp{% endblock %}
 {% block head_extra %}
-  <script defer src="/static/js/web.js?v=4"></script>
+  <script defer src="/static/js/web.js?v=5"></script>
 {% endblock %}
 {% block content %}
   <div class="overview">
-    <h1>File library</h1>
+    <h1>Thư viện tệp TeleDrive</h1>
     <dl class="numbers">
-      <div><dt>Total files</dt><dd>{{ stats.total_files }}</dd></div>
-      <div><dt>Active files</dt><dd>{{ stats.active_files }}</dd></div>
-      <div><dt>Downloads</dt><dd>{{ stats.total_downloads }}</dd></div>
+      <div><dt>Tổng số tệp</dt><dd>{{ stats.total_files }}</dd></div>
+      <div><dt>Đang hoạt động</dt><dd>{{ stats.active_files }}</dd></div>
+      <div><dt>Tổng lượt tải</dt><dd>{{ stats.total_downloads }}</dd></div>
     </dl>
   </div>
 
-  <section class="panel library" aria-label="File management">
+  <section class="panel library" aria-label="Quản lý tệp">
     <form class="search" role="search" action="/admin/" method="get">
-      <label for="q">Search files</label>
-      <input type="search" id="q" name="q" value="{{ query }}" placeholder="File name">
-      <button class="primary">Search</button>
-      {% if query %}<a href="/admin/">Clear</a>{% endif %}
+      <label for="q">Tìm kiếm tệp</label>
+      <input type="search" id="q" name="q" value="{{ query }}" placeholder="Nhập tên tệp...">
+      <button class="primary">Tìm kiếm</button>
+      {% if query %}<a href="/admin/">Xóa lọc</a>{% endif %}
     </form>
     {% if files %}
-      <table aria-label="Files list">
+      <table aria-label="Danh sách tệp">
         <thead>
-          <tr><th>File name</th><th class="count">Downloads</th><th>Status</th><th class="actions">Actions</th></tr>
+          <tr><th>Tên tệp</th><th class="count">Lượt tải</th><th>Trạng thái</th><th class="actions">Thao tác</th></tr>
         </thead>
         <tbody>
           {% for f in files %}
@@ -45,7 +33,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
               <th scope="row">
                 <div class="filename">
                   {% set ext = f.name.rsplit('.', 1)[-1] %}
-                  <span class="extension" aria-hidden="true">{{ ext|upper if '.' in f.name and 0 < ext|length <= 4 else 'FILE' }}</span>
+                  <span class="extension" aria-hidden="true">{{ ext|upper if '.' in f.name and 0 < ext|length <= 4 else 'TỆP' }}</span>
                   {% if not f.expired %}
                     <a href="/f/{{ f.file_id }}" class="file-link"><bdi>{{ f.name }}</bdi></a>
                   {% else %}
@@ -53,28 +41,28 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
                   {% endif %}
                 </div>
               </th>
-              <td class="count">{{ f.downloads }}<span> download{{ 's' if f.downloads != 1 }}</span></td>
+              <td class="count">{{ f.downloads }}<span> lượt tải</span></td>
               <td>
                 {% if f.expired %}
-                  <span class="expired">Expired</span>
+                  <span class="expired">Đã hết hạn</span>
                 {% elif f.expires_at %}
-                  <span class="expiring">Expiring</span>
+                  <span class="expiring">Có thời hạn</span>
                 {% else %}
-                  <span class="active">Active</span>
+                  <span class="active">Vĩnh viễn</span>
                 {% endif %}
               </td>
               <td class="actions">
                 <div>
                   {% if not f.expired %}
-                    <button type="button" class="copy-btn" data-copy-path="/file/{{ f.file_id }}">Copy</button>
+                    <button type="button" class="copy-btn" data-copy-path="/file/{{ f.file_id }}">Sao chép</button>
                     <form method="post" action="/admin/file/{{ f.file_id }}/disable"
-                          data-confirm="Disable the link for {{ f.name }}? Automatic cleanup may delete the file.">
-                      <button aria-label="Disable link for {{ f.name }}">Disable</button>
+                          data-confirm="Vô hiệu hóa liên kết của tệp {{ f.name }}? Tính năng dọn dẹp tự động có thể sẽ xóa tệp này.">
+                      <button aria-label="Vô hiệu hóa liên kết cho {{ f.name }}">Tắt link</button>
                     </form>
                   {% endif %}
                   <form method="post" action="/admin/file/{{ f.file_id }}/delete"
-                        data-confirm="Permanently delete {{ f.name }}?">
-                    <button class="danger" aria-label="Delete {{ f.name }}">Delete</button>
+                        data-confirm="Xóa vĩnh viễn tệp {{ f.name }}? Hành động này không thể hoàn tác.">
+                    <button class="danger" aria-label="Xóa {{ f.name }}">Xóa</button>
                   </form>
                 </div>
               </td>
@@ -83,18 +71,18 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
         </tbody>
       </table>
       {% if files|length == 50 %}
-        <p class="limit">Showing the first 50 files. Search by name to narrow the list.</p>
+        <p class="limit">Đang hiển thị 50 tệp gần nhất. Hãy tìm theo tên để lọc chính xác hơn.</p>
       {% endif %}
     {% else %}
-      <p class="empty">{{ 'No files match your search.' if query else 'No files yet. Upload a file on the home page or through the Telegram bot.' }}</p>
+      <p class="empty">{{ 'Không tìm thấy tệp nào khớp với từ khóa.' if query else 'Chưa có tệp nào. Hãy tải tệp lên ở trang chủ TeleDrive.' }}</p>
     {% endif %}
   </section>
 
   <div class="activity">
     {% for heading, items, field, empty in [
-      ('Most downloaded', top_files, 'downloads', 'No downloads yet.'),
-      ('Recent uploads', recent_files, 'created_at', 'No uploads yet.'),
-      ('Expiring soon', expiring_files, 'expires_at', 'No upcoming expirations.')
+      ('Tải nhiều nhất', top_files, 'downloads', 'Chưa có lượt tải nào.'),
+      ('Tải lên gần đây', recent_files, 'created_at', 'Chưa có tệp nào được tải lên.'),
+      ('Sắp hết hạn', expiring_files, 'expires_at', 'Không có tệp nào sắp hết hạn.')
     ] %}
       <section>
         <h2>{{ heading }}</h2>
@@ -105,7 +93,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
               {% if field == 'downloads' %}
                 <strong>{{ item.downloads }}</strong>
               {% elif item[field] %}
-                <time datetime="{{ item[field].isoformat() }}">{{ item[field].strftime('%d %b %Y') }}</time>
+                <time datetime="{{ item[field].isoformat() }}">{{ item[field].strftime('%d/%m/%Y') }}</time>
               {% endif %}
             </li>
           {% else %}
