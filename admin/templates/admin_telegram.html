@@ -1,0 +1,130 @@
+{% extends "base.html" %}
+{% set page = "admin_telegram" %}
+{% block title %}Kết nối tài khoản Telegram (Admin){% endblock %}
+{% block head_extra %}
+  <script defer src="/static/js/web.js?v=10"></script>
+{% endblock %}
+{% block content %}
+  <section class="hero-banner">
+    <div class="hero-text">
+      <div class="mode-badges">
+        <span class="badge badge-web">Chỉ dành cho Quản trị viên</span>
+        {% if tg_account %}
+          <span class="badge badge-tg">Đã kết nối: {{ tg_account.first_name }}{% if tg_account.username %} (@{{ tg_account.username }}){% endif %}</span>
+        {% else %}
+          <span class="badge badge-warn">Chưa kết nối tài khoản Telegram</span>
+        {% endif %}
+      </div>
+      <h1>Cấu hình kho lưu trữ Telegram Cloud</h1>
+      <p class="subtitle">Chọn riêng 2 kênh Telegram (hoặc bấm tạo kênh riêng mới ngay tại đây) để tách biệt rõ ràng dữ liệu Kho Admin và tệp người dùng vãng lai tải lên.</p>
+    </div>
+  </section>
+
+  {% if tg_account %}
+    <section class="panel tg-account-bar" id="admin-tg-config" data-tg-mode="admin" data-auto-load-dialogs="1">
+      <div class="tg-account-info">
+        <div>
+          <span class="hint">Tài khoản Telegram chủ hệ thống:</span>
+          <strong>{{ tg_account.first_name }}{% if tg_account.username %} (@{{ tg_account.username }}){% endif %} · {{ tg_account.phone }}</strong>
+        </div>
+        <div class="tg-account-actions">
+          <button type="button" id="btn-load-dialogs" data-tg-mode="admin" class="btn-outline">Làm mới danh sách kênh</button>
+          <button type="button" id="btn-tg-logout" data-tg-mode="admin" class="danger">Ngắt kết nối Telegram</button>
+        </div>
+      </div>
+
+      <div class="upload-options-grid" style="grid-template-columns: repeat(2, minmax(0, 1fr));">
+        <div class="opt-field">
+          <label for="admin-storage-select">Kênh lưu <strong>Kho cá nhân Admin</strong>:</label>
+          <div class="hint" style="margin-bottom:6px;">Đang chọn: <strong id="current-admin-storage">{{ tg_account.storage_chat_title }}</strong></div>
+          <select id="admin-storage-select" data-storage-scope="admin" data-tg-mode="admin">
+            <option value="{{ tg_account.storage_chat_id }}">{{ tg_account.storage_chat_title }} (đang tải kênh...)</option>
+          </select>
+          <form class="inline-create-channel" data-create-scope="admin" data-tg-mode="admin">
+            <input type="text" placeholder="Hoặc tạo kênh riêng mới (VD: TeleDrive Admin)" required maxlength="70">
+            <button type="submit" class="primary">Tạo kênh</button>
+          </form>
+        </div>
+
+        <div class="opt-field">
+          <label for="user-storage-select">Kênh lưu <strong>Tệp khách tải lên (không đăng nhập)</strong>:</label>
+          <div class="hint" style="margin-bottom:6px;">Đang chọn: <strong id="current-user-storage">{{ tg_account.user_storage_chat_title }}</strong></div>
+          <select id="user-storage-select" data-storage-scope="user" data-tg-mode="admin">
+            <option value="{{ tg_account.user_storage_chat_id }}">{{ tg_account.user_storage_chat_title }} (đang tải kênh...)</option>
+          </select>
+          <form class="inline-create-channel" data-create-scope="user" data-tg-mode="admin">
+            <input type="text" placeholder="Hoặc tạo kênh riêng mới (VD: TeleDrive Users)" required maxlength="70">
+            <button type="submit" class="primary">Tạo kênh</button>
+          </form>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel library tg-browser-section">
+      <div class="section-head">
+        <div>
+          <h2>Nhập nhanh tệp có sẵn từ Telegram vào Kho Admin</h2>
+          <p class="hint">Chọn kênh hoặc Tin nhắn đã lưu để lấy danh sách tệp có sẵn và tạo link chia sẻ ngay.</p>
+        </div>
+        <div class="tg-account-actions">
+          <select id="browse-chat-select" aria-label="Chọn nguồn duyệt tệp Telegram" style="min-width:220px;">
+            <option value="{{ tg_account.storage_chat_id }}">{{ tg_account.storage_chat_title }}</option>
+          </select>
+          <button type="button" id="btn-load-tg-files" data-tg-mode="admin" class="primary">Tải danh sách tệp</button>
+        </div>
+      </div>
+      <div id="tg-files-wrap">
+        <p class="empty">Chọn kênh ở góc trên bên phải rồi bấm "Tải danh sách tệp" để nhập tệp vào Kho Admin.</p>
+      </div>
+    </section>
+  {% else %}
+    <section class="panel tg-login-card" style="max-width: 600px;" data-auth-mode="admin">
+      <h2>Đăng nhập tài khoản Telegram của Admin</h2>
+      <p class="subtitle" style="margin-top:6px;">Sau khi kết nối, toàn bộ tệp của Admin và khách tải lên đều tự động lưu lên kênh Telegram bạn chọn, không tốn ổ cứng server.</p>
+
+      <div id="tg-auth-error" class="auth-alert" hidden role="alert"></div>
+
+      <form id="tg-step-phone" class="tg-form" data-auth-mode="admin">
+        {% if not has_env_api %}
+          <div class="api-help-box">
+            <strong>Lấy API_ID và API_HASH miễn phí (chỉ cần nhập 1 lần):</strong>
+            <ol>
+              <li>Mở <a href="https://my.telegram.org" target="_blank" rel="noopener">my.telegram.org</a> và đăng nhập bằng số điện thoại Telegram.</li>
+              <li>Chọn <strong>API development tools</strong> -> tạo ứng dụng bất kỳ.</li>
+              <li>Sao chép <code>App api_id</code> và <code>App api_hash</code> dán vào bên dưới.</li>
+            </ol>
+          </div>
+          <label for="tg-api-id">API ID</label>
+          <input id="tg-api-id" type="text" inputmode="numeric" value="{{ default_api_id }}" placeholder="Ví dụ: 24567890" required>
+
+          <label for="tg-api-hash">API Hash</label>
+          <input id="tg-api-hash" type="text" placeholder="Ví dụ: 0123456789abcdef0123456789abcdef" required>
+        {% else %}
+          <p class="hint">Đã có sẵn <code>API_ID</code> và <code>API_HASH</code> từ cấu hình môi trường.</p>
+        {% endif %}
+
+        <label for="tg-phone">Số điện thoại Telegram (kèm mã quốc gia)</label>
+        <input id="tg-phone" type="tel" autocomplete="tel" placeholder="+84912345678" required>
+
+        <button type="submit" id="btn-send-code" class="primary btn-lg">Gửi mã xác thực Telegram</button>
+      </form>
+
+      <form id="tg-step-code" class="tg-form" data-auth-mode="admin" hidden>
+        <p class="hint">Telegram đã gửi mã xác thực 5 chữ số vào ứng dụng Telegram của bạn.</p>
+        <label for="tg-code">Mã xác thực (OTP)</label>
+        <input id="tg-code" type="text" inputmode="numeric" autocomplete="one-time-code" placeholder="Nhập mã 5 số..." required>
+        <div class="form-row-actions">
+          <button type="submit" id="btn-verify-code" class="primary btn-lg">Xác nhận kết nối</button>
+          <button type="button" id="btn-back-phone" class="btn-outline">Nhập lại số</button>
+        </div>
+      </form>
+
+      <form id="tg-step-2fa" class="tg-form" data-auth-mode="admin" hidden>
+        <p class="hint">Tài khoản Telegram có bật bảo mật 2 bước (2FA). Vui lòng nhập mật khẩu đám mây.</p>
+        <label for="tg-2fa">Mật khẩu xác thực 2 bước (2FA)</label>
+        <input id="tg-2fa" type="password" autocomplete="current-password" placeholder="Nhập mật khẩu 2FA..." required>
+        <button type="submit" id="btn-verify-2fa" class="primary btn-lg">Hoàn tất kết nối</button>
+      </form>
+    </section>
+  {% endif %}
+{% endblock %}

@@ -31,6 +31,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from fastapi.templating import Jinja2Templates
 from starlette.background import BackgroundTask
 
+from admin.settings_store import get_site_config
 from app.client_ip import client_ip
 from app.state import TEMP_PREFIX, UPLOAD_DIR, purge, s3
 from app.tg_storage import CLIENT_CHUNK_SIZE, TelegramAuthError, tg_drive
@@ -47,11 +48,10 @@ from config import (
     MAX_FILE_MB,
     MIN_FREE_DISK_MB,
     REQUIRE_TG_LOGIN,
-    SITE_NAME,
     STORAGE_BACKEND,
     WEB_UPLOAD_ENABLED,
 )
-from db.database import STORAGE_TARGET, Database
+from db.database import STORAGE_TARGET, Database, classify_filename
 
 router = APIRouter()
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -66,7 +66,18 @@ VIDEO_EXTS = {"mp4", "webm", "mov", "m4v", "ogv"}
 AUDIO_EXTS = {"mp3", "wav", "ogg", "m4a", "flac", "aac", "opus"}
 PDF_EXTS = {"pdf"}
 
+CATEGORY_LABELS = {
+    "all": "Tất cả",
+    "video": "Video",
+    "image": "Hình ảnh",
+    "audio": "Âm thanh",
+    "document": "Tài liệu",
+    "archive": "Nén & Cài đặt",
+    "other": "Khác",
+}
+
 _UPLOAD_SESSIONS: dict[str, dict[str, Any]] = {}
+_FINGERPRINT_INDEX: dict[str, str] = {}
 _SESSION_LOCK = asyncio.Lock()
 
 
@@ -113,15 +124,29 @@ def serialize_file(row: dict, base_url: str) -> dict:
     expires_at = row.get("expires_at")
     created_at = row.get("created_at")
     file_id = row["file_id"]
+    name = row["name"]
+    category = row.get("category") or classify_filename(name)
+    ext = name.rsplit(".", 1)[-1].upper() if "." in name else "TỆP"
+    if len(ext) > 4:
+        ext = "TỆP"
     return {
         "file_id": file_id,
-        "name": row["name"],
+        "name": name,
+        "ext": ext,
         "file_size": int(row.get("file_size") or 0),
         "size_human": format_bytes(row.get("file_size")),
         "downloads": int(row.get("downloads") or 0),
         "backend": row.get("backend") or STORAGE_BACKEND,
+        "space": row.get("space") or "user",
+        "folder": row.get("folder") or "Mặc định",
+        "category": category,
+        "category_label": CATEGORY_LABELS.get(category, "Khác"),
+        "note": row.get("note") or "",
+        "pinned": bool(row.get("pinned")),
+        "is_public": True if row.get("is_public") is None else bool(row.get("is_public")),
         "expires_at": expires_at.isoformat() if isinstance(expires_at, datetime) else expires_at,
         "created_at": created_at.isoformat() if isinstance(created_at, datetime) else created_at,
+        "created_human": created_at.strftime("%d/%m/%Y %H:%M") if isinstance(created_at, datetime) else "",
         "download_url": f"{base_url}/file/{file_id}",
         "share_url": f"{base_url}/f/{file_id}",
     }
@@ -129,7 +154,7 @@ def serialize_file(row: dict, base_url: str) -> dict:
 
 def _compute_chunk_size(total_size: int, backend: str) -> int:
     if backend == "telegram":
-        return CLIENT_CHUNK_SIZE  # 8 MiB exact multiple of 512 KiB MTProto part size
+        return CLIENT_CHUNK_SIZE
     if total_size <= 0:
         return CLIENT_CHUNK_SIZE
     needed = math.ceil(total_size / MAX_S3_PARTS)
@@ -149,6 +174,9 @@ async def _get_logged_in_tg_account(request: Request) -> Optional[dict[str, Any]
 
 
 async def _abort_session(session: dict[str, Any]):
+    fp = session.get("fingerprint")
+    if fp and _FINGERPRINT_INDEX.get(fp) == session.get("upload_id"):
+        _FINGERPRINT_INDEX.pop(fp, None)
     try:
         if session["backend"] == "local":
             Path(session["temp_path"]).unlink(missing_ok=True)
@@ -184,20 +212,28 @@ async def count_download(ip: str, file_id: str):
 
 
 # ============================================================
-# Pages: Home, Telegram Login, File Share
+# Pages: Home (User Space), Telegram Login, Share Page
 # ============================================================
 
 
 @router.get("/", response_class=HTMLResponse)
-async def home_page(request: Request):
-    tg_account = await _get_logged_in_tg_account(request)
+async def home_page(
+    request: Request,
+    cat: str = Query("all"),
+    q: str = Query(""),
+    sort: str = Query("newest"),
+):
+    site_cfg = await get_site_config()
     is_admin = bool(request.session.get("admin_id"))
-    can_upload = WEB_UPLOAD_ENABLED and bool(tg_account)
+    user_tg_account = await _get_logged_in_tg_account(request) if site_cfg["allow_user_tg_login"] else None
+    can_upload = WEB_UPLOAD_ENABLED and site_cfg["allow_user_upload"]
 
     stats = None
-    recent_files = []
-    if tg_account:
-        owner_id = int(tg_account["id"])
+    user_files = []
+    cat_counts = {k: 0 for k in CATEGORY_LABELS}
+
+    if user_tg_account:
+        owner_id = int(user_tg_account["id"])
         stats = await Database.pool.fetchrow(
             """
             SELECT
@@ -208,38 +244,90 @@ async def home_page(request: Request):
                 WHERE expires_at IS NULL OR expires_at > NOW()
               ) AS active_files
             FROM files
-            WHERE owner_account_id=$1
+            WHERE space='user' AND owner_account_id=$1
             """,
             owner_id,
         )
-        recent_rows = await Database.pool.fetch(
+        cat_rows = await Database.pool.fetch(
             """
-            SELECT file_id, name, file_size, downloads, backend, expires_at, created_at
+            SELECT category, COUNT(*) AS cnt
             FROM files
-            WHERE owner_account_id=$1 AND (expires_at IS NULL OR expires_at > NOW())
-            ORDER BY created_at DESC
-            LIMIT 30
+            WHERE space='user' AND owner_account_id=$1 AND (expires_at IS NULL OR expires_at > NOW())
+            GROUP BY category
             """,
             owner_id,
         )
+        total_active = 0
+        for r in cat_rows:
+            c = r["category"] or "other"
+            cnt = int(r["cnt"] or 0)
+            cat_counts[c] = cnt
+            total_active += cnt
+        cat_counts["all"] = total_active
+
+        order_sql = {
+            "newest": "pinned DESC, created_at DESC",
+            "size": "pinned DESC, file_size DESC",
+            "downloads": "pinned DESC, downloads DESC",
+            "name": "pinned DESC, LOWER(name) ASC",
+        }.get(sort, "pinned DESC, created_at DESC")
+
+        if cat in CATEGORY_LABELS and cat != "all":
+            rows = await Database.pool.fetch(
+                f"""
+                SELECT file_id, name, file_size, downloads, backend, space, folder, category,
+                       note, pinned, is_public, expires_at, created_at
+                FROM files
+                WHERE space='user' AND owner_account_id=$1
+                  AND category=$2 AND LOWER(name) LIKE LOWER($3)
+                  AND (expires_at IS NULL OR expires_at > NOW())
+                ORDER BY {order_sql}
+                LIMIT 60
+                """,
+                owner_id,
+                cat,
+                f"%{q.strip()}%",
+            )
+        else:
+            rows = await Database.pool.fetch(
+                f"""
+                SELECT file_id, name, file_size, downloads, backend, space, folder, category,
+                       note, pinned, is_public, expires_at, created_at
+                FROM files
+                WHERE space='user' AND owner_account_id=$1
+                  AND LOWER(name) LIKE LOWER($2)
+                  AND (expires_at IS NULL OR expires_at > NOW())
+                ORDER BY {order_sql}
+                LIMIT 60
+                """,
+                owner_id,
+                f"%{q.strip()}%",
+            )
         base_url = get_public_base(request)
-        recent_files = [serialize_file(dict(r), base_url) for r in recent_rows]
+        user_files = [serialize_file(dict(r), base_url) for r in rows]
 
     return templates.TemplateResponse(
         request,
         "index.html",
         {
             "request": request,
-            "site_name": SITE_NAME,
-            "stats": stats,
-            "used_human": format_bytes(stats["used_bytes"] if stats else 0),
-            "recent_files": recent_files,
+            "site_name": site_cfg["site_name"],
+            "site_tagline": site_cfg["site_tagline"],
+            "accent_color": site_cfg["accent_color"],
+            "allow_user_upload": site_cfg["allow_user_upload"],
+            "allow_user_tg_login": site_cfg["allow_user_tg_login"],
             "max_file_mb": MAX_FILE_MB,
             "can_upload": can_upload,
-            "tg_account": tg_account,
             "is_admin": is_admin,
-            "has_env_api": bool(API_ID and API_HASH),
-            "admin_enabled": ADMIN_ENABLED,
+            "tg_account": user_tg_account,
+            "stats": stats,
+            "used_human": format_bytes(stats["used_bytes"] if stats else 0),
+            "user_files": user_files,
+            "cat_counts": cat_counts,
+            "category_labels": CATEGORY_LABELS,
+            "current_cat": cat if cat in CATEGORY_LABELS else "all",
+            "current_sort": sort,
+            "query": q,
             "storage_backend": STORAGE_BACKEND,
             "db_backend": DB_BACKEND,
         },
@@ -247,19 +335,29 @@ async def home_page(request: Request):
 
 
 @router.get("/login", response_class=HTMLResponse)
-async def tg_login_page(request: Request):
-    tg_account = await _get_logged_in_tg_account(request)
-    if tg_account:
+async def user_tg_login_page(request: Request):
+    site_cfg = await get_site_config()
+    if not site_cfg["allow_user_tg_login"]:
         return RedirectResponse("/", status_code=302)
+    if await _get_logged_in_tg_account(request):
+        return RedirectResponse("/", status_code=302)
+
+    # Reuse Admin's API_ID/API_HASH automatically if available so regular users only enter phone + OTP!
+    admin_acc = await tg_drive.get_admin_account_row()
+    has_shared_api = bool((API_ID and API_HASH) or (admin_acc and admin_acc.get("api_id") and admin_acc.get("api_hash")))
+
     return templates.TemplateResponse(
         request,
         "tg_login.html",
         {
             "request": request,
-            "site_name": SITE_NAME,
+            "site_name": site_cfg["site_name"],
+            "accent_color": site_cfg["accent_color"],
+            "allow_user_tg_login": True,
             "is_admin": bool(request.session.get("admin_id")),
-            "has_env_api": bool(API_ID and API_HASH),
+            "has_env_api": has_shared_api,
             "default_api_id": API_ID or "",
+            "auth_mode": "user",
         },
     )
 
@@ -268,7 +366,8 @@ async def tg_login_page(request: Request):
 async def share_page(file_id: str, request: Request):
     row = await Database.pool.fetchrow(
         """
-        SELECT file_id, name, file_size, downloads, backend, expires_at, created_at
+        SELECT file_id, name, file_size, downloads, backend, space, folder, category,
+               note, is_public, owner_account_id, expires_at, created_at
         FROM files
         WHERE file_id=$1 AND (expires_at IS NULL OR expires_at > NOW())
         """,
@@ -277,6 +376,13 @@ async def share_page(file_id: str, request: Request):
     if not row:
         raise HTTPException(404, "Không tìm thấy tệp hoặc liên kết đã hết hạn.")
 
+    is_admin = bool(request.session.get("admin_id"))
+    tg_account = await _get_logged_in_tg_account(request)
+    is_owner = tg_account and row.get("owner_account_id") == int(tg_account["id"])
+    if row.get("is_public") is False and not is_admin and not is_owner:
+        raise HTTPException(403, "Tệp này đang ở chế độ riêng tư và không được chia sẻ công khai.")
+
+    site_cfg = await get_site_config()
     base_url = get_public_base(request)
     preview_kind, mime_type = detect_preview_kind(row["name"])
     ext = row["name"].rsplit(".", 1)[-1].upper() if "." in row["name"] else "TỆP"
@@ -288,7 +394,10 @@ async def share_page(file_id: str, request: Request):
         "share.html",
         {
             "request": request,
-            "site_name": SITE_NAME,
+            "site_name": site_cfg["site_name"],
+            "accent_color": site_cfg["accent_color"],
+            "is_admin": is_admin,
+            "tg_account": tg_account,
             "file": dict(row),
             "ext": ext,
             "size_human": format_bytes(row["file_size"]),
@@ -307,14 +416,49 @@ async def share_page(file_id: str, request: Request):
 # ============================================================
 
 
+async def _resolve_tg_actor(request: Request, mode: str) -> tuple[dict[str, Any], bool]:
+    """Return (account_row, is_admin_mode) enforcing strict Admin vs User separation."""
+    if mode == "admin":
+        if not request.session.get("admin_id"):
+            raise HTTPException(403, "Chỉ quản trị viên mới có quyền thực hiện thao tác này.")
+        acc = await tg_drive.get_admin_account_row()
+        if not acc:
+            raise HTTPException(401, "Admin chưa kết nối tài khoản Telegram.")
+        return acc, True
+
+    site_cfg = await get_site_config()
+    if not site_cfg["allow_user_tg_login"]:
+        raise HTTPException(403, "Quản trị viên đã tắt tính năng đăng nhập Telegram cho người dùng.")
+    acc = await _get_logged_in_tg_account(request)
+    if not acc:
+        raise HTTPException(401, "Vui lòng đăng nhập tài khoản Telegram của bạn trước.")
+    return acc, False
+
+
 @router.post("/api/tg/auth/send-code")
 async def tg_auth_send_code(request: Request, payload: dict[str, Any] = Body(...)):
+    mode = "admin" if str(payload.get("mode") or "user").strip() == "admin" else "user"
+    if mode == "admin":
+        if not request.session.get("admin_id"):
+            raise HTTPException(403, "Chỉ quản trị viên mới có quyền kết nối tài khoản Telegram Admin.")
+    else:
+        site_cfg = await get_site_config()
+        if not site_cfg["allow_user_tg_login"]:
+            raise HTTPException(403, "Quản trị viên đã tắt đăng nhập Telegram cho người dùng.")
+
     phone = str(payload.get("phone") or "").strip()
     raw_api_id = str(payload.get("api_id") or "").strip()
     raw_api_hash = str(payload.get("api_hash") or "").strip()
 
     api_id = int(raw_api_id) if raw_api_id.isdigit() else API_ID
     api_hash = raw_api_hash or API_HASH
+
+    # Reuse Admin's configured API_ID/API_HASH if user didn't supply one
+    if not api_id or not api_hash:
+        admin_acc = await tg_drive.get_admin_account_row()
+        if admin_acc and admin_acc.get("api_id") and admin_acc.get("api_hash"):
+            api_id = int(admin_acc["api_id"])
+            api_hash = str(admin_acc["api_hash"])
 
     if not api_id or not api_hash:
         raise HTTPException(
@@ -323,15 +467,19 @@ async def tg_auth_send_code(request: Request, payload: dict[str, Any] = Body(...
         )
 
     try:
-        token = await tg_drive.send_login_code(api_id, api_hash, phone)
+        token = await tg_drive.send_login_code(api_id, api_hash, phone, role=mode)
     except TelegramAuthError as exc:
         raise HTTPException(exc.status_code, exc.message) from exc
 
-    return {"ok": True, "login_token": token}
+    return {"ok": True, "login_token": token, "mode": mode}
 
 
 @router.post("/api/tg/auth/verify-code")
 async def tg_auth_verify_code(request: Request, payload: dict[str, Any] = Body(...)):
+    mode = "admin" if str(payload.get("mode") or "user").strip() == "admin" else "user"
+    if mode == "admin" and not request.session.get("admin_id"):
+        raise HTTPException(403, "Chỉ quản trị viên mới có quyền xác thực tài khoản Telegram Admin.")
+
     token = str(payload.get("login_token") or "").strip()
     code = str(payload.get("code") or "").strip()
     try:
@@ -344,9 +492,11 @@ async def tg_auth_verify_code(request: Request, payload: dict[str, Any] = Body(.
             )
         raise HTTPException(exc.status_code, exc.message) from exc
 
-    request.session["tg_account_id"] = int(acc["id"])
+    if mode == "user":
+        request.session["tg_account_id"] = int(acc["id"])
     return {
         "ok": True,
+        "mode": mode,
         "account": {
             "id": acc["id"],
             "first_name": acc["first_name"],
@@ -359,6 +509,10 @@ async def tg_auth_verify_code(request: Request, payload: dict[str, Any] = Body(.
 
 @router.post("/api/tg/auth/verify-2fa")
 async def tg_auth_verify_2fa(request: Request, payload: dict[str, Any] = Body(...)):
+    mode = "admin" if str(payload.get("mode") or "user").strip() == "admin" else "user"
+    if mode == "admin" and not request.session.get("admin_id"):
+        raise HTTPException(403, "Chỉ quản trị viên mới có quyền xác thực tài khoản Telegram Admin.")
+
     token = str(payload.get("login_token") or "").strip()
     password = str(payload.get("password") or "")
     try:
@@ -366,9 +520,11 @@ async def tg_auth_verify_2fa(request: Request, payload: dict[str, Any] = Body(..
     except TelegramAuthError as exc:
         raise HTTPException(exc.status_code, exc.message) from exc
 
-    request.session["tg_account_id"] = int(acc["id"])
+    if mode == "user":
+        request.session["tg_account_id"] = int(acc["id"])
     return {
         "ok": True,
+        "mode": mode,
         "account": {
             "id": acc["id"],
             "first_name": acc["first_name"],
@@ -380,53 +536,83 @@ async def tg_auth_verify_2fa(request: Request, payload: dict[str, Any] = Body(..
 
 
 @router.post("/api/tg/logout")
-async def tg_auth_logout(request: Request):
-    acc = await _get_logged_in_tg_account(request)
-    if acc:
-        await tg_drive.logout_account(int(acc["id"]))
+async def tg_auth_logout(request: Request, payload: dict[str, Any] = Body(default={})):
+    mode = "admin" if str((payload or {}).get("mode") or "user").strip() == "admin" else "user"
+    if mode == "admin":
+        if not request.session.get("admin_id"):
+            raise HTTPException(403, "Không có quyền.")
+        acc = await tg_drive.get_admin_account_row()
+        if acc:
+            await tg_drive.logout_account(int(acc["id"]))
+        return {"ok": True}
+
     request.session.pop("tg_account_id", None)
     return {"ok": True}
 
 
 @router.get("/api/tg/dialogs")
-async def tg_list_dialogs(request: Request):
-    acc = await _get_logged_in_tg_account(request)
-    if not acc:
-        raise HTTPException(401, "Vui lòng đăng nhập tài khoản Telegram trước.")
+async def tg_list_dialogs(request: Request, mode: str = Query("admin")):
+    acc, _ = await _resolve_tg_actor(request, mode)
     try:
         targets = await tg_drive.list_storage_targets(int(acc["id"]))
     except TelegramAuthError as exc:
         raise HTTPException(exc.status_code, exc.message) from exc
     return {
-        "current_id": acc["storage_chat_id"],
-        "current_title": acc["storage_chat_title"],
+        "admin_current_id": acc["storage_chat_id"],
+        "admin_current_title": acc["storage_chat_title"],
+        "user_current_id": acc.get("user_storage_chat_id") or acc["storage_chat_id"],
+        "user_current_title": acc.get("user_storage_chat_title") or acc["storage_chat_title"],
         "targets": targets,
     }
 
 
+@router.post("/api/tg/create-channel")
+async def tg_create_channel(request: Request, payload: dict[str, Any] = Body(...)):
+    mode = "admin" if str(payload.get("mode") or "admin").strip() == "admin" else "user"
+    acc, is_admin_mode = await _resolve_tg_actor(request, mode)
+    title = str(payload.get("title") or "").strip()
+    scope = str(payload.get("scope") or ("admin" if is_admin_mode else "user")).strip()
+    try:
+        created = await tg_drive.create_private_channel(int(acc["id"]), title)
+    except TelegramAuthError as exc:
+        raise HTTPException(exc.status_code, exc.message) from exc
+
+    if is_admin_mode and scope in {"admin", "user"}:
+        await tg_drive.set_storage_target(int(acc["id"]), created["id"], created["title"], scope=scope)
+    elif not is_admin_mode:
+        await tg_drive.set_storage_target(int(acc["id"]), created["id"], created["title"], scope="user")
+
+    return {"ok": True, "channel": created, "scope": scope}
+
+
 @router.post("/api/tg/storage")
 async def tg_select_storage(request: Request, payload: dict[str, Any] = Body(...)):
-    acc = await _get_logged_in_tg_account(request)
-    if not acc:
-        raise HTTPException(401, "Vui lòng đăng nhập tài khoản Telegram trước.")
+    mode = "admin" if str(payload.get("mode") or "admin").strip() == "admin" else "user"
+    acc, is_admin_mode = await _resolve_tg_actor(request, mode)
     chat_id = str(payload.get("chat_id") or "me").strip()
     title = str(payload.get("title") or "Tin nhắn đã lưu (Saved Messages)").strip()
-    await tg_drive.set_storage_target(int(acc["id"]), chat_id, title)
-    return {"ok": True, "chat_id": chat_id, "title": title}
+    scope = "user" if (not is_admin_mode or str(payload.get("scope") or "admin").strip() == "user") else "admin"
+    await tg_drive.set_storage_target(int(acc["id"]), chat_id, title, scope=scope)
+    return {"ok": True, "scope": scope, "chat_id": chat_id, "title": title}
 
 
 @router.get("/api/tg/messages")
-async def tg_list_messages(request: Request, limit: int = Query(30, ge=1, le=80)):
-    acc = await _get_logged_in_tg_account(request)
-    if not acc:
-        raise HTTPException(401, "Vui lòng đăng nhập tài khoản Telegram trước.")
+async def tg_list_messages(
+    request: Request,
+    mode: str = Query("admin"),
+    chat_id: Optional[str] = Query(None),
+    limit: int = Query(30, ge=1, le=80),
+):
+    acc, _ = await _resolve_tg_actor(request, mode)
+    selected_chat = chat_id or (acc["storage_chat_id"] if mode == "admin" else (acc.get("user_storage_chat_id") or acc["storage_chat_id"]))
     try:
-        items = await tg_drive.list_telegram_files(int(acc["id"]), limit=limit)
+        items = await tg_drive.list_telegram_files(int(acc["id"]), limit=limit, chat_id=selected_chat)
     except TelegramAuthError as exc:
         raise HTTPException(exc.status_code, exc.message) from exc
     for item in items:
         item["size_human"] = format_bytes(item["size"])
     return {
+        "chat_id": selected_chat,
         "storage_title": acc["storage_chat_title"],
         "files": items,
     }
@@ -434,9 +620,11 @@ async def tg_list_messages(request: Request, limit: int = Query(30, ge=1, le=80)
 
 @router.post("/api/tg/import")
 async def tg_import_existing_message(request: Request, payload: dict[str, Any] = Body(...)):
-    acc = await _get_logged_in_tg_account(request)
-    if not acc:
-        raise HTTPException(401, "Vui lòng đăng nhập tài khoản Telegram trước.")
+    mode = "admin" if str(payload.get("mode") or "admin").strip() == "admin" else "user"
+    acc, is_admin_mode = await _resolve_tg_actor(request, mode)
+
+    space = "admin" if is_admin_mode else "user"
+    folder = str(payload.get("folder") or "Mặc định").strip()[:60] or "Mặc định"
 
     try:
         message_id = int(payload.get("message_id"))
@@ -451,6 +639,7 @@ async def tg_import_existing_message(request: Request, payload: dict[str, Any] =
         raise HTTPException(400, "Không xác định được dung lượng tệp.")
 
     file_id = uuid.uuid4().hex
+    category = classify_filename(name)
     manifest = {
         "account_id": int(acc["id"]),
         "volumes": [{"chat_id": chat_id, "message_id": message_id, "size": size}],
@@ -460,8 +649,9 @@ async def tg_import_existing_message(request: Request, payload: dict[str, Any] =
 
     await Database.pool.execute(
         """
-        INSERT INTO files (file_id, path, backend, storage_target, name, file_size, expires_at, created_at, owner_account_id)
-        VALUES ($1, $2, 'telegram', 'telegram:mtproto', $3, $4, $5, $6, $7)
+        INSERT INTO files (file_id, path, backend, storage_target, name, file_size, expires_at, created_at,
+                           owner_account_id, space, folder, category, note, pinned, is_public)
+        VALUES ($1, $2, 'telegram', 'telegram:mtproto', $3, $4, $5, $6, $7, $8, $9, $10, '', FALSE, TRUE)
         """,
         file_id,
         json.dumps(manifest),
@@ -470,28 +660,31 @@ async def tg_import_existing_message(request: Request, payload: dict[str, Any] =
         expires_at,
         created_at,
         int(acc["id"]),
+        space,
+        folder,
+        category,
     )
 
-    base_url = get_public_base(request)
-    return JSONResponse(
-        {
-            "file_id": file_id,
-            "name": name,
-            "file_size": size,
-            "size_human": format_bytes(size),
-            "downloads": 0,
-            "backend": "telegram",
-            "expires_at": expires_at.isoformat() if expires_at else None,
-            "created_at": created_at.isoformat(),
-            "download_url": f"{base_url}/file/{file_id}",
-            "share_url": f"{base_url}/f/{file_id}",
-        },
-        status_code=201,
-    )
+    row = {
+        "file_id": file_id,
+        "name": name,
+        "file_size": size,
+        "downloads": 0,
+        "backend": "telegram",
+        "space": space,
+        "folder": folder,
+        "category": category,
+        "note": "",
+        "pinned": False,
+        "is_public": True,
+        "expires_at": expires_at,
+        "created_at": created_at,
+    }
+    return JSONResponse(serialize_file(row, get_public_base(request)), status_code=201)
 
 
 # ============================================================
-# Chunked Upload API (Direct to Telegram Cloud / S3 / Local)
+# Resumable Chunked Upload API (Pause / Resume / Offline Recovery)
 # ============================================================
 
 
@@ -500,17 +693,40 @@ async def init_chunked_upload(request: Request, payload: dict[str, Any] = Body(.
     if not WEB_UPLOAD_ENABLED:
         raise HTTPException(403, "Tính năng tải lên qua web hiện đang bị tắt.")
 
-    tg_account = await _get_logged_in_tg_account(request)
+    site_cfg = await get_site_config()
     is_admin = bool(request.session.get("admin_id"))
+    req_space = str(payload.get("space") or "user").strip().lower()
+    if req_space == "admin":
+        if not is_admin:
+            raise HTTPException(403, "Chỉ quản trị viên mới được tải tệp vào Kho cá nhân Admin.")
+        space = "admin"
+        tg_account = await tg_drive.get_admin_account_row()
+        owner_account_id = int(tg_account["id"]) if tg_account else None
+    else:
+        if not site_cfg["allow_user_upload"] and not is_admin:
+            raise HTTPException(403, "Quản trị viên đã tạm tắt quyền tải lên của người dùng.")
+        space = "user"
+        # If user logged in with their own Telegram account, upload to THEIR Telegram & assign ownership to them!
+        # Otherwise (anonymous guest), upload to Admin's Telegram user channel seamlessly!
+        user_tg = await _get_logged_in_tg_account(request) if site_cfg["allow_user_tg_login"] else None
+        if user_tg:
+            tg_account = user_tg
+            owner_account_id = int(user_tg["id"])
+        else:
+            tg_account = await tg_drive.get_admin_account_row()
+            owner_account_id = None
 
-    # If user is logged in to Telegram, always store directly to Telegram Cloud!
-    effective_backend = "telegram" if tg_account else STORAGE_BACKEND
-    if effective_backend == "telegram" and not tg_account:
-        raise HTTPException(401, "Vui lòng đăng nhập tài khoản Telegram để tải tệp lên kho lưu trữ Telegram.")
-    if REQUIRE_TG_LOGIN and not tg_account and not is_admin:
-        raise HTTPException(401, "Vui lòng đăng nhập tài khoản trước khi tải tệp lên.")
+    if tg_account:
+        effective_backend = "telegram"
+    else:
+        effective_backend = "s3" if (STORAGE_BACKEND == "s3" and s3 is not None) else "local"
 
     filename = safe_filename(str(payload.get("filename") or ""))
+    folder = str(payload.get("folder") or "Mặc định").strip()[:60] or "Mặc định"
+    note = str(payload.get("note") or "").strip()[:300]
+    is_public = True if payload.get("is_public") is None else bool(payload.get("is_public"))
+    fingerprint = str(payload.get("fingerprint") or "").strip()[:128]
+
     try:
         total_size = int(payload.get("size") or 0)
         ttl = int(payload.get("ttl") or 0)
@@ -524,6 +740,28 @@ async def init_chunked_upload(request: Request, payload: dict[str, Any] = Body(.
     if MAX_FILE_MB is not None and total_size > MAX_FILE_MB * MIB:
         raise HTTPException(413, f"Tệp vượt quá giới hạn cho phép ({MAX_FILE_MB} MB).")
 
+    # Check if an interrupted upload with the same fingerprint can be resumed
+    owner_scope = f"admin" if space == "admin" else f"u:{tg_account['id'] if tg_account else 'anon'}"
+    scoped_fp = f"{owner_scope}:{fingerprint}" if fingerprint else ""
+
+    async with _SESSION_LOCK:
+        await _prune_stale_sessions()
+        if scoped_fp and scoped_fp in _FINGERPRINT_INDEX:
+            existing_id = _FINGERPRINT_INDEX[scoped_fp]
+            existing = _UPLOAD_SESSIONS.get(existing_id)
+            if existing and existing["expected_size"] == total_size and existing["backend"] == effective_backend:
+                existing["updated_at"] = time.monotonic()
+                return {
+                    "upload_id": existing_id,
+                    "file_id": existing["file_id"],
+                    "backend": existing["backend"],
+                    "chunk_size": existing["chunk_size"],
+                    "total_chunks": existing["total_chunks"],
+                    "completed_parts": sorted(existing["parts"].keys()),
+                    "received_bytes": existing["received_bytes"],
+                    "resumed": True,
+                }
+
     file_id = uuid.uuid4().hex
     if not filename:
         filename = f"{file_id}.bin"
@@ -531,6 +769,7 @@ async def init_chunked_upload(request: Request, payload: dict[str, Any] = Body(.
     upload_id = uuid.uuid4().hex
     key = uuid.uuid4().hex
     chunk_size = _compute_chunk_size(total_size, effective_backend)
+    total_chunks = max(1, math.ceil(total_size / chunk_size))
 
     session: dict[str, Any] = {
         "upload_id": upload_id,
@@ -540,8 +779,14 @@ async def init_chunked_upload(request: Request, payload: dict[str, Any] = Body(.
         "received_bytes": 0,
         "ttl": ttl,
         "backend": effective_backend,
-        "owner_account_id": int(tg_account["id"]) if tg_account else None,
+        "space": space,
+        "folder": folder,
+        "note": note,
+        "is_public": is_public,
+        "owner_account_id": owner_account_id,
         "chunk_size": chunk_size,
+        "total_chunks": total_chunks,
+        "fingerprint": scoped_fp,
         "parts": {},
         "lock": asyncio.Lock(),
         "updated_at": time.monotonic(),
@@ -550,7 +795,7 @@ async def init_chunked_upload(request: Request, payload: dict[str, Any] = Body(.
     if effective_backend == "telegram":
         try:
             uploader = await tg_drive.create_volume_uploader(
-                int(tg_account["id"]), filename, total_size
+                int(tg_account["id"]), filename, total_size, space=space
             )
         except TelegramAuthError as exc:
             raise HTTPException(exc.status_code, exc.message) from exc
@@ -577,16 +822,34 @@ async def init_chunked_upload(request: Request, payload: dict[str, Any] = Body(.
         session["multipart_id"] = resp["UploadId"]
 
     async with _SESSION_LOCK:
-        await _prune_stale_sessions()
         _UPLOAD_SESSIONS[upload_id] = session
+        if scoped_fp:
+            _FINGERPRINT_INDEX[scoped_fp] = upload_id
 
     return {
         "upload_id": upload_id,
         "file_id": file_id,
         "backend": effective_backend,
-        "owner_account_id": int(tg_account["id"]) if tg_account else None,
         "chunk_size": chunk_size,
-        "total_chunks": max(1, math.ceil(total_size / chunk_size)),
+        "total_chunks": total_chunks,
+        "completed_parts": [],
+        "received_bytes": 0,
+        "resumed": False,
+    }
+
+
+@router.get("/api/upload/status/{upload_id}")
+async def get_upload_status(upload_id: str):
+    session = _UPLOAD_SESSIONS.get(upload_id)
+    if not session:
+        raise HTTPException(404, "Phiên tải lên không tồn tại hoặc đã hết hạn.")
+    return {
+        "upload_id": upload_id,
+        "backend": session["backend"],
+        "chunk_size": session["chunk_size"],
+        "total_chunks": session["total_chunks"],
+        "completed_parts": sorted(session["parts"].keys()),
+        "received_bytes": session["received_bytes"],
     }
 
 
@@ -606,13 +869,15 @@ async def upload_chunk(
 
     async with session["lock"]:
         session["updated_at"] = time.monotonic()
+        if part_number in session["parts"]:
+            return {
+                "ok": True,
+                "part_number": part_number,
+                "received_bytes": session["received_bytes"],
+                "skipped": True,
+            }
+
         if session["backend"] == "telegram":
-            if part_number in session["parts"]:
-                return {
-                    "ok": True,
-                    "part_number": part_number,
-                    "received_bytes": session["received_bytes"],
-                }
             try:
                 await session["tg_uploader"].feed_chunk(data)
             except Exception as exc:
@@ -629,9 +894,8 @@ async def upload_chunk(
                     fh.write(data)
 
             await asyncio.to_thread(_write_part)
-            prev_len = session["parts"].get(part_number, 0)
             session["parts"][part_number] = len(data)
-            session["received_bytes"] += len(data) - prev_len
+            session["received_bytes"] += len(data)
         else:
             resp = await asyncio.to_thread(
                 s3.upload_part,
@@ -641,10 +905,8 @@ async def upload_chunk(
                 UploadId=session["multipart_id"],
                 Body=data,
             )
-            prev = session["parts"].get(part_number)
-            prev_len = prev["size"] if prev else 0
             session["parts"][part_number] = {"etag": resp["ETag"], "size": len(data)}
-            session["received_bytes"] += len(data) - prev_len
+            session["received_bytes"] += len(data)
 
     return {
         "ok": True,
@@ -700,12 +962,14 @@ async def complete_chunked_upload(upload_id: str, request: Request):
         ttl = session["ttl"]
         expires_at = datetime.now(timezone.utc) + timedelta(seconds=ttl) if ttl > 0 else None
         created_at = datetime.now(timezone.utc)
+        category = classify_filename(session["name"])
 
         try:
             await Database.pool.execute(
                 """
-                INSERT INTO files (file_id, path, backend, storage_target, name, file_size, expires_at, created_at, owner_account_id)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                INSERT INTO files (file_id, path, backend, storage_target, name, file_size, expires_at, created_at,
+                                   owner_account_id, space, folder, category, note, pinned, is_public)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, FALSE, $14)
                 """,
                 session["file_id"],
                 stored_path,
@@ -716,31 +980,43 @@ async def complete_chunked_upload(upload_id: str, request: Request):
                 expires_at,
                 created_at,
                 session.get("owner_account_id"),
+                session["space"],
+                session["folder"],
+                category,
+                session["note"],
+                session["is_public"],
             )
+            if session["space"] == "admin":
+                await Database.pool.execute(
+                    "INSERT INTO folders (space, name) VALUES ('admin', $1) ON CONFLICT (space, name) DO NOTHING",
+                    session["folder"],
+                )
         except Exception:
             if backend == "local":
                 Path(stored_path).unlink(missing_ok=True)
             raise
         finally:
+            fp = session.get("fingerprint")
+            if fp and _FINGERPRINT_INDEX.get(fp) == upload_id:
+                _FINGERPRINT_INDEX.pop(fp, None)
             _UPLOAD_SESSIONS.pop(upload_id, None)
 
-    base_url = get_public_base(request)
-    return JSONResponse(
-        {
-            "file_id": session["file_id"],
-            "name": session["name"],
-            "file_size": total_size,
-            "size_human": format_bytes(total_size),
-            "downloads": 0,
-            "backend": backend,
-            "ttl": ttl,
-            "expires_at": expires_at.isoformat() if expires_at else None,
-            "created_at": created_at.isoformat(),
-            "download_url": f"{base_url}/file/{session['file_id']}",
-            "share_url": f"{base_url}/f/{session['file_id']}",
-        },
-        status_code=201,
-    )
+    row = {
+        "file_id": session["file_id"],
+        "name": session["name"],
+        "file_size": total_size,
+        "downloads": 0,
+        "backend": backend,
+        "space": session["space"],
+        "folder": session["folder"],
+        "category": category,
+        "note": session["note"],
+        "pinned": False,
+        "is_public": session["is_public"],
+        "expires_at": expires_at,
+        "created_at": created_at,
+    }
+    return JSONResponse(serialize_file(row, get_public_base(request)), status_code=201)
 
 
 @router.delete("/api/upload/{upload_id}")
@@ -752,127 +1028,43 @@ async def cancel_chunked_upload(upload_id: str):
 
 
 # ============================================================
-# Standard Single-Request Upload API (for direct API / scripts)
+# File CRUD, Bulk Actions & Metadata APIs
 # ============================================================
 
 
-@router.post("/api/upload")
-async def upload_file_web(
-    request: Request,
-    file: UploadFile = File(...),
-    ttl: int = Form(0),
-):
-    if not WEB_UPLOAD_ENABLED:
-        raise HTTPException(403, "Tính năng tải lên qua web hiện đang bị tắt.")
-
-    tg_account = await _get_logged_in_tg_account(request)
-    is_admin = bool(request.session.get("admin_id"))
-    if REQUIRE_TG_LOGIN and not tg_account and not is_admin:
-        raise HTTPException(401, "Vui lòng đăng nhập tài khoản Telegram trước khi tải lên.")
-
-    ip = client_ip(request)
-    if await limited(f"rate:upload:{ip}", max(20, GLOBAL_RATE_LIMIT_REQUESTS // 2), GLOBAL_RATE_LIMIT_WINDOW):
-        raise HTTPException(429, "Quá nhiều yêu cầu tải lên. Vui lòng thử lại sau ít giây.")
-
-    if ttl < 0 or ttl > 365 * 86400:
-        raise HTTPException(400, "Thời gian hết hạn (TTL) không hợp lệ.")
-
-    file_id = uuid.uuid4().hex
-    original_name = safe_filename(file.filename or "") or f"{file_id}.bin"
-    max_bytes = MAX_FILE_MB * MIB if MAX_FILE_MB is not None else None
-    key = uuid.uuid4().hex
-    total_size = 0
-
-    if tg_account:
-        # Read into chunks and stream directly via TelegramVolumeUploadState
-        data = await file.read()
-        await file.close()
-        total_size = len(data)
-        if total_size <= 0:
-            raise HTTPException(400, "Không thể tải lên tệp rỗng.")
-        uploader = await tg_drive.create_volume_uploader(int(tg_account["id"]), original_name, total_size)
-        await uploader.feed_chunk(data)
-        manifest = await uploader.finalize()
-        stored_path = json.dumps(manifest)
-        backend = "telegram"
-        target_id = "telegram:mtproto"
-    else:
-        UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-        stored_path = str(UPLOAD_DIR / key) if STORAGE_BACKEND == "local" else key
-        with TemporaryDirectory(dir=UPLOAD_DIR, prefix=TEMP_PREFIX) as tmpdir:
-            temp_path = Path(tmpdir) / "payload"
-            try:
-                with open(temp_path, "wb") as out:
-                    while True:
-                        chunk = await file.read(STREAM_CHUNK_SIZE)
-                        if not chunk:
-                            break
-                        total_size += len(chunk)
-                        if max_bytes is not None and total_size > max_bytes:
-                            raise HTTPException(413, f"Tệp vượt quá giới hạn cho phép ({MAX_FILE_MB} MB).")
-                        await asyncio.to_thread(out.write, chunk)
-            finally:
-                await file.close()
-            if total_size <= 0:
-                raise HTTPException(400, "Không thể tải lên tệp rỗng.")
-            if STORAGE_BACKEND == "local":
-                await asyncio.to_thread(os.replace, temp_path, stored_path)
-            else:
-                await asyncio.to_thread(s3.upload_file, str(temp_path), AWS_S3_BUCKET_NAME, key)
-        backend = STORAGE_BACKEND
-        target_id = STORAGE_TARGET
-
-    expires_at = datetime.now(timezone.utc) + timedelta(seconds=ttl) if ttl > 0 else None
-    created_at = datetime.now(timezone.utc)
-
-    await Database.pool.execute(
-        """
-        INSERT INTO files (file_id, path, backend, storage_target, name, file_size, expires_at, created_at, owner_account_id)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-        """,
-        file_id,
-        stored_path,
-        backend,
-        target_id,
-        original_name,
-        total_size,
-        expires_at,
-        created_at,
-        int(tg_account["id"]) if tg_account else None,
-    )
-
-    base_url = get_public_base(request)
-    return JSONResponse(
-        {
-            "file_id": file_id,
-            "name": original_name,
-            "file_size": total_size,
-            "size_human": format_bytes(total_size),
-            "downloads": 0,
-            "backend": backend,
-            "ttl": ttl,
-            "expires_at": expires_at.isoformat() if expires_at else None,
-            "created_at": created_at.isoformat(),
-            "download_url": f"{base_url}/file/{file_id}",
-            "share_url": f"{base_url}/f/{file_id}",
-        },
-        status_code=201,
-    )
-
-
 @router.get("/api/files")
-async def list_recent_files(request: Request, limit: int = Query(20, ge=1, le=50)):
+async def list_recent_files(
+    request: Request,
+    space: str = Query("user"),
+    limit: int = Query(50, ge=1, le=200),
+):
     tg_account = await _get_logged_in_tg_account(request)
     is_admin = bool(request.session.get("admin_id"))
     if not tg_account and not is_admin:
         return {"files": []}
-    if tg_account and not is_admin:
+
+    if space == "admin":
+        if not is_admin:
+            raise HTTPException(403, "Không có quyền truy cập Kho cá nhân Admin.")
         rows = await Database.pool.fetch(
             """
-            SELECT file_id, name, file_size, downloads, backend, expires_at, created_at
+            SELECT file_id, name, file_size, downloads, backend, space, folder, category,
+                   note, pinned, is_public, expires_at, created_at
             FROM files
-            WHERE owner_account_id=$1 AND (expires_at IS NULL OR expires_at > NOW())
-            ORDER BY created_at DESC
+            WHERE space='admin' AND (expires_at IS NULL OR expires_at > NOW())
+            ORDER BY pinned DESC, created_at DESC
+            LIMIT $1
+            """,
+            limit,
+        )
+    elif tg_account and not is_admin:
+        rows = await Database.pool.fetch(
+            """
+            SELECT file_id, name, file_size, downloads, backend, space, folder, category,
+                   note, pinned, is_public, expires_at, created_at
+            FROM files
+            WHERE space='user' AND owner_account_id=$1 AND (expires_at IS NULL OR expires_at > NOW())
+            ORDER BY pinned DESC, created_at DESC
             LIMIT $2
             """,
             int(tg_account["id"]),
@@ -881,9 +1073,10 @@ async def list_recent_files(request: Request, limit: int = Query(20, ge=1, le=50
     else:
         rows = await Database.pool.fetch(
             """
-            SELECT file_id, name, file_size, downloads, backend, expires_at, created_at
+            SELECT file_id, name, file_size, downloads, backend, space, folder, category,
+                   note, pinned, is_public, expires_at, created_at
             FROM files
-            WHERE expires_at IS NULL OR expires_at > NOW()
+            WHERE space='user' AND (expires_at IS NULL OR expires_at > NOW())
             ORDER BY created_at DESC
             LIMIT $1
             """,
@@ -891,6 +1084,61 @@ async def list_recent_files(request: Request, limit: int = Query(20, ge=1, le=50
         )
     base_url = get_public_base(request)
     return {"files": [serialize_file(dict(r), base_url) for r in rows]}
+
+
+@router.patch("/api/files/{file_id}")
+async def update_file_meta(file_id: str, request: Request, payload: dict[str, Any] = Body(...)):
+    tg_account = await _get_logged_in_tg_account(request)
+    is_admin = bool(request.session.get("admin_id"))
+    if not tg_account and not is_admin:
+        raise HTTPException(401, "Vui lòng đăng nhập để chỉnh sửa tệp.")
+
+    row = await Database.pool.fetchrow("SELECT * FROM files WHERE file_id=$1", file_id)
+    if not row:
+        raise HTTPException(404, "Không tìm thấy tệp.")
+
+    if not is_admin and (row.get("space") == "admin" or row.get("owner_account_id") != int(tg_account["id"])):
+        raise HTTPException(403, "Bạn không có quyền chỉnh sửa tệp này.")
+
+    new_name = safe_filename(str(payload.get("name"))) if payload.get("name") is not None else row["name"]
+    if not new_name:
+        new_name = row["name"]
+    new_cat = classify_filename(new_name)
+    new_folder = (
+        (str(payload.get("folder")).strip()[:60] or "Mặc định")
+        if payload.get("folder") is not None
+        else (row.get("folder") or "Mặc định")
+    )
+    new_note = (
+        str(payload.get("note")).strip()[:300]
+        if payload.get("note") is not None
+        else (row.get("note") or "")
+    )
+    new_pinned = bool(payload["pinned"]) if "pinned" in payload else bool(row.get("pinned"))
+    new_public = bool(payload["is_public"]) if "is_public" in payload else (True if row.get("is_public") is None else bool(row.get("is_public")))
+
+    await Database.pool.execute(
+        """
+        UPDATE files
+        SET name=$1, category=$2, folder=$3, note=$4, pinned=$5, is_public=$6
+        WHERE file_id=$7
+        """,
+        new_name,
+        new_cat,
+        new_folder,
+        new_note,
+        new_pinned,
+        new_public,
+        file_id,
+    )
+    if row.get("space") == "admin":
+        await Database.pool.execute(
+            "INSERT INTO folders (space, name) VALUES ('admin', $1) ON CONFLICT (space, name) DO NOTHING",
+            new_folder,
+        )
+
+    updated = await Database.pool.fetchrow("SELECT * FROM files WHERE file_id=$1", file_id)
+    return serialize_file(dict(updated), get_public_base(request))
 
 
 @router.delete("/api/files/{file_id}")
@@ -901,13 +1149,13 @@ async def delete_own_file(file_id: str, request: Request):
         raise HTTPException(401, "Vui lòng đăng nhập để xóa tệp.")
 
     row = await Database.pool.fetchrow(
-        "SELECT file_id, path, backend, owner_account_id FROM files WHERE file_id=$1",
+        "SELECT file_id, path, backend, space, owner_account_id FROM files WHERE file_id=$1",
         file_id,
     )
     if not row:
         raise HTTPException(404, "Không tìm thấy tệp.")
 
-    if not is_admin and row.get("owner_account_id") != int(tg_account["id"]):
+    if not is_admin and (row.get("space") == "admin" or row.get("owner_account_id") != int(tg_account["id"])):
         raise HTTPException(403, "Bạn không có quyền xóa tệp của tài khoản khác.")
 
     await Database.pool.execute(
@@ -918,11 +1166,46 @@ async def delete_own_file(file_id: str, request: Request):
     return {"ok": True, "file_id": file_id}
 
 
+@router.post("/api/files/bulk-delete")
+async def bulk_delete_files(request: Request, payload: dict[str, Any] = Body(...)):
+    tg_account = await _get_logged_in_tg_account(request)
+    is_admin = bool(request.session.get("admin_id"))
+    if not tg_account and not is_admin:
+        raise HTTPException(401, "Vui lòng đăng nhập để xóa tệp.")
+
+    file_ids = [str(fid).strip() for fid in (payload.get("file_ids") or []) if str(fid).strip()]
+    if not file_ids:
+        raise HTTPException(400, "Chưa chọn tệp nào để xóa.")
+
+    deleted = []
+    for fid in file_ids[:100]:
+        row = await Database.pool.fetchrow(
+            "SELECT file_id, path, backend, space, owner_account_id FROM files WHERE file_id=$1",
+            fid,
+        )
+        if not row:
+            continue
+        if not is_admin and (row.get("space") == "admin" or row.get("owner_account_id") != int(tg_account["id"])):
+            continue
+        await Database.pool.execute(
+            "UPDATE files SET expires_at=NOW(), delete_pending=TRUE WHERE file_id=$1",
+            fid,
+        )
+        try:
+            await purge(fid, row["path"], row.get("backend"))
+        except Exception:
+            logging.exception("Bulk delete pending for %s", fid)
+        deleted.append(fid)
+
+    return {"ok": True, "deleted": deleted, "count": len(deleted)}
+
+
 @router.get("/api/files/{file_id}")
 async def get_file_metadata(file_id: str, request: Request):
     row = await Database.pool.fetchrow(
         """
-        SELECT file_id, name, file_size, downloads, backend, expires_at, created_at
+        SELECT file_id, name, file_size, downloads, backend, space, folder, category,
+               note, pinned, is_public, owner_account_id, expires_at, created_at
         FROM files
         WHERE file_id=$1 AND (expires_at IS NULL OR expires_at > NOW())
         """,
@@ -930,11 +1213,16 @@ async def get_file_metadata(file_id: str, request: Request):
     )
     if not row:
         raise HTTPException(404, "Không tìm thấy tệp.")
+    is_admin = bool(request.session.get("admin_id"))
+    tg_account = await _get_logged_in_tg_account(request)
+    is_owner = tg_account and row.get("owner_account_id") == int(tg_account["id"])
+    if row.get("is_public") is False and not is_admin and not is_owner:
+        raise HTTPException(403, "Tệp đang ở chế độ riêng tư.")
     return serialize_file(dict(row), get_public_base(request))
 
 
 # ============================================================
-# Direct Download / Stream Endpoint (Public, supports HTTP 206)
+# Direct Download / Resumable Stream Endpoint (HTTP 206 + ETag)
 # ============================================================
 
 
@@ -976,14 +1264,24 @@ async def get_file(file_id: str, request: Request, inline: bool = Query(False)):
         )
 
     row = await Database.pool.fetchrow(
-        """SELECT path, name, file_size, backend FROM files
+        """SELECT path, name, file_size, backend, is_public, owner_account_id FROM files
            WHERE file_id=$1 AND (expires_at IS NULL OR expires_at > NOW())""",
         file_id,
     )
     if not row:
         raise HTTPException(404, "Không tìm thấy tệp.")
 
-    headers = {"Cache-Control": "private, no-store"}
+    is_admin = bool(request.session.get("admin_id"))
+    tg_account = await _get_logged_in_tg_account(request)
+    is_owner = tg_account and row.get("owner_account_id") == int(tg_account["id"])
+    if row.get("is_public") is False and not is_admin and not is_owner:
+        raise HTTPException(403, "Tệp này đang ở chế độ riêng tư.")
+
+    headers = {
+        "Cache-Control": "private, max-age=0, must-revalidate",
+        "ETag": f'"{file_id}"',
+        "Accept-Ranges": "bytes",
+    }
     counter = BackgroundTask(count_download, ip, file_id)
     _, guessed_mime = detect_preview_kind(row["name"])
     backend = row.get("backend") or STORAGE_BACKEND
@@ -1009,7 +1307,6 @@ async def get_file(file_id: str, request: Request, inline: bool = Query(False)):
 
         disposition = "inline" if inline else "attachment"
         headers["Content-Disposition"] = f"{disposition}; filename*=UTF-8''" + quote(row["name"], safe="")
-        headers["Accept-Ranges"] = "bytes"
         headers["Content-Length"] = str(end - start + 1)
 
         return StreamingResponse(

@@ -1,34 +1,50 @@
 <!-- Copyright 2025 Aman. Licensed under the Apache License, Version 2.0. -->
 <!doctype html>
-<html lang="vi">
+<html lang="vi" data-accent="{{ accent_color or 'sky' }}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% block title %}{% endblock %} | {{ site_name or 'TeleDrive' }}</title>
-  <link rel="stylesheet" href="/static/css/admin.css?v=7">
-  <script defer src="/static/js/admin.js?v=7"></script>
+  <link rel="stylesheet" href="/static/css/admin.css?v=10">
+  <script defer src="/static/js/admin.js?v=10"></script>
   {% block head_extra %}{% endblock %}
 </head>
 <body class="{{ page }}">
   <header>
     <div class="wrap bar">
-      <a href="/" class="brand-link"><strong class="brand">Tele<span>Drive</span></strong></a>
+      <a href="/" class="brand-link">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/>
+          </svg>
+        </span>
+        <strong class="brand">{{ site_name or 'TeleDrive' }}</strong>
+      </a>
       <nav aria-label="Điều hướng chính">
-        <a href="/" {% if page == 'home' %}aria-current="page"{% endif %}>Kho tệp</a>
-        {% if not tg_account and page not in ('dashboard', 'settings', 'login') %}
-          <a href="/login" {% if page == 'tg_login' %}aria-current="page"{% endif %}>Đăng nhập Telegram</a>
-        {% endif %}
-        {% if is_admin or page in ('dashboard', 'settings') %}
-          <a href="/admin/" {% if page == 'dashboard' %}aria-current="page"{% endif %}>Quản trị</a>
+        <a href="/" {% if page == 'home' %}aria-current="page"{% endif %}>Tải tệp lên</a>
+        {% if is_admin or page in ('vault', 'dashboard', 'settings', 'admin_telegram') %}
+          <a href="/admin/" {% if page == 'vault' %}aria-current="page"{% endif %}>Kho cá nhân Admin</a>
+          <a href="/admin/users" {% if page == 'dashboard' %}aria-current="page"{% endif %}>Tệp người dùng</a>
+          <a href="/admin/telegram" {% if page == 'admin_telegram' %}aria-current="page"{% endif %}>Tài khoản Telegram</a>
           <a href="/admin/settings" {% if page == 'settings' %}aria-current="page"{% endif %}>Cài đặt</a>
         {% endif %}
       </nav>
-      <button type="button" id="theme-toggle" hidden>Chế độ tối</button>
-      {% if page in ('dashboard', 'settings') %}
-        <form method="post" action="/admin/logout">
-          <button>Đăng xuất</button>
-        </form>
-      {% endif %}
+      <div class="bar-right">
+        <span id="net-status-pill" class="net-pill net-online" hidden>Trực tuyến</span>
+        {% if page in ('home', 'share') and allow_user_tg_login %}
+          {% if tg_account %}
+            <span class="net-pill net-online">{{ tg_account.first_name }}</span>
+          {% else %}
+            <a href="/login" class="btn-outline" style="min-height:34px;padding:0 12px;font-size:.8rem;">Đăng nhập kho riêng</a>
+          {% endif %}
+        {% endif %}
+        <button type="button" id="theme-toggle" hidden>Chế độ tối</button>
+        {% if is_admin or page in ('vault', 'dashboard', 'settings', 'admin_telegram') %}
+          <form method="post" action="/admin/logout">
+            <button class="btn-ghost-danger">Đăng xuất Admin</button>
+          </form>
+        {% endif %}
+      </div>
     </div>
   </header>
   <main class="wrap">{% block content %}{% endblock %}</main>

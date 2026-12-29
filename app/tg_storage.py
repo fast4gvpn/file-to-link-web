@@ -30,6 +30,7 @@ from telethon.errors import (
     SessionPasswordNeededError,
 )
 from telethon.sessions import StringSession
+from telethon.tl.functions.channels import CreateChannelRequest
 from telethon.tl.functions.upload import SaveBigFilePartRequest, SaveFilePartRequest
 from telethon.tl.types import (
     Channel,
@@ -48,7 +49,8 @@ MTPROTO_PART_SIZE = 512 * 1024  # 512 KiB (maximum MTProto part size)
 CLIENT_CHUNK_SIZE = 8 * MIB     # 8 MiB per HTTP chunk (= 16 * 512 KiB, exact multiple)
 VOLUME_MAX_BYTES = 1536 * MIB   # 1.5 GiB per Telegram message (safe under 2 GiB free limit)
 BIG_FILE_THRESHOLD = 10 * MIB   # MTProto uses SaveBigFilePart above 10 MiB
-UPLOAD_CONCURRENCY = 4
+UPLOAD_CONCURRENCY = 6
+DOWNLOAD_REQUEST_SIZE = 1024 * 1024  # 1 MiB per MTProto download chunk for higher throughput
 
 
 class TelegramAuthError(Exception):
@@ -300,9 +302,12 @@ class TelegramDriveManager:
             )
             return dict(row) if row else None
         row = await Database.pool.fetchrow(
-            "SELECT * FROM tg_accounts WHERE is_active=TRUE ORDER BY id DESC LIMIT 1"
+            "SELECT * FROM tg_accounts WHERE role='admin' AND is_active=TRUE ORDER BY id DESC LIMIT 1"
         )
         return dict(row) if row else None
+
+    async def get_admin_account_row(self) -> Optional[dict[str, Any]]:
+        return await self.get_account_row(None)
 
     async def get_client(self, account_id: Optional[int] = None) -> tuple[TelegramClient, dict[str, Any]]:
         acc = await self.get_account_row(account_id)
@@ -333,7 +338,7 @@ class TelegramDriveManager:
                 await client.connect()
         return client, acc
 
-    async def send_login_code(self, api_id: int, api_hash: str, phone: str) -> str:
+    async def send_login_code(self, api_id: int, api_hash: str, phone: str, role: str = "admin") -> str:
         phone_clean = phone.strip()
         if not phone_clean.startswith("+") or len(phone_clean) < 8:
             raise TelegramAuthError("Số điện thoại phải gồm mã quốc gia (ví dụ: +84912345678).")
@@ -368,6 +373,7 @@ class TelegramDriveManager:
             "api_id": int(api_id),
             "api_hash": api_hash.strip(),
             "phone": phone_clean,
+            "role": "admin" if role == "admin" else "user",
             "phone_code_hash": sent.phone_code_hash,
             "created_at": time.monotonic(),
         }
@@ -383,19 +389,22 @@ class TelegramDriveManager:
         first_name = " ".join(
             p for p in (getattr(me, "first_name", None), getattr(me, "last_name", None)) if p
         ).strip() or f"User {user_id}"
+        role = pend.get("role", "user")
 
         existing = await Database.pool.fetchrow(
-            "SELECT id, storage_chat_id, storage_chat_title FROM tg_accounts WHERE user_id=$1",
+            "SELECT id, role FROM tg_accounts WHERE user_id=$1",
             user_id,
         )
         if existing:
             acc_id = int(existing["id"])
+            # Never downgrade an existing admin account to user
+            final_role = "admin" if (existing.get("role") == "admin" or role == "admin") else "user"
             await Database.pool.execute(
                 """
                 UPDATE tg_accounts
                 SET phone=$1, username=$2, first_name=$3, api_id=$4, api_hash=$5,
-                    session_string=$6, is_active=TRUE
-                WHERE id=$7
+                    session_string=$6, role=$7, is_active=TRUE
+                WHERE id=$8
                 """,
                 pend["phone"],
                 username,
@@ -403,6 +412,7 @@ class TelegramDriveManager:
                 pend["api_id"],
                 pend["api_hash"],
                 session_str,
+                final_role,
                 acc_id,
             )
         else:
@@ -410,8 +420,12 @@ class TelegramDriveManager:
                 """
                 INSERT INTO tg_accounts
                   (phone, user_id, username, first_name, api_id, api_hash, session_string,
-                   storage_chat_id, storage_chat_title, is_active, created_at)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, 'me', 'Tin nhắn đã lưu (Saved Messages)', TRUE, $8)
+                   storage_chat_id, storage_chat_title, user_storage_chat_id, user_storage_chat_title,
+                   role, is_active, created_at)
+                VALUES ($1, $2, $3, $4, $5, $6, $7,
+                        'me', 'Tin nhắn đã lưu (Saved Messages)',
+                        'me', 'Tin nhắn đã lưu (Saved Messages)',
+                        $8, TRUE, $9)
                 RETURNING id
                 """,
                 pend["phone"],
@@ -421,6 +435,7 @@ class TelegramDriveManager:
                 pend["api_id"],
                 pend["api_hash"],
                 session_str,
+                role,
                 now,
             )
             acc_id = int(row["id"])
@@ -536,32 +551,68 @@ class TelegramDriveManager:
                 )
         return targets
 
-    async def set_storage_target(self, account_id: int, chat_id: str, title: str):
-        await Database.pool.execute(
-            "UPDATE tg_accounts SET storage_chat_id=$1, storage_chat_title=$2 WHERE id=$3",
-            chat_id,
-            title,
-            account_id,
-        )
+    async def set_storage_target(self, account_id: int, chat_id: str, title: str, scope: str = "admin"):
+        if scope == "user":
+            await Database.pool.execute(
+                "UPDATE tg_accounts SET user_storage_chat_id=$1, user_storage_chat_title=$2 WHERE id=$3",
+                chat_id,
+                title,
+                account_id,
+            )
+        else:
+            await Database.pool.execute(
+                "UPDATE tg_accounts SET storage_chat_id=$1, storage_chat_title=$2 WHERE id=$3",
+                chat_id,
+                title,
+                account_id,
+            )
 
-    async def list_telegram_files(self, account_id: int, limit: int = 30) -> list[dict[str, Any]]:
+    async def create_private_channel(self, account_id: int, title: str, about: str = "Kho lưu trữ TeleDrive") -> dict[str, str]:
+        client, _ = await self.get_client(account_id)
+        clean_title = title.strip()[:80]
+        if not clean_title:
+            raise TelegramAuthError("Vui lòng nhập tên kênh Telegram.")
+        try:
+            updates = await client(
+                CreateChannelRequest(
+                    title=clean_title,
+                    about=about,
+                    broadcast=True,
+                )
+            )
+            chat = updates.chats[0]
+            # Telethon dialog ID for supergroups/channels is -100{channel_id}
+            full_id = f"-100{chat.id}"
+            return {"id": full_id, "title": chat.title, "type": "channel"}
+        except FloodWaitError as exc:
+            raise TelegramAuthError(f"Telegram đang giới hạn tạo kênh. Thử lại sau {exc.seconds} giây.", 429) from exc
+        except Exception as exc:
+            raise TelegramAuthError(f"Không thể tạo kênh mới trên Telegram: {exc}") from exc
+
+    async def list_telegram_files(
+        self, account_id: int, limit: int = 30, chat_id: Optional[str] = None
+    ) -> list[dict[str, Any]]:
         client, acc = await self.get_client(account_id)
-        entity = _parse_chat_target(acc.get("storage_chat_id"))
+        target_chat = str(chat_id or acc.get("storage_chat_id") or "me")
+        entity = _parse_chat_target(target_chat)
         results: list[dict[str, Any]] = []
         async for msg in client.iter_messages(entity, limit=limit * 3):
             info = _extract_media_info(msg)
             if info and info["size"] > 0:
-                info["chat_id"] = str(acc.get("storage_chat_id") or "me")
+                info["chat_id"] = target_chat
                 results.append(info)
                 if len(results) >= limit:
                     break
         return results
 
     async def create_volume_uploader(
-        self, account_id: int, filename: str, total_size: int
+        self, account_id: int, filename: str, total_size: int, space: str = "user"
     ) -> TelegramVolumeUploadState:
         client, acc = await self.get_client(account_id)
-        storage_chat_id = str(acc.get("storage_chat_id") or "me")
+        if space == "user":
+            storage_chat_id = str(acc.get("user_storage_chat_id") or acc.get("storage_chat_id") or "me")
+        else:
+            storage_chat_id = str(acc.get("storage_chat_id") or "me")
         return TelegramVolumeUploadState(
             client=client,
             account_id=int(acc["id"]),
@@ -625,7 +676,7 @@ class TelegramDriveManager:
             async for raw in client.iter_download(
                 msg.media,
                 offset=aligned_offset,
-                request_size=MTPROTO_PART_SIZE,
+                request_size=DOWNLOAD_REQUEST_SIZE,
             ):
                 if skip_prefix > 0:
                     if len(raw) <= skip_prefix:

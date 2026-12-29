@@ -99,10 +99,11 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title=SITE_NAME, lifespan=lifespan)
 
-# Always enable SessionMiddleware so Telegram web login & admin sessions work seamlessly
+# Always enable SessionMiddleware with 30-day persistent cookie
 app.add_middleware(
     SessionMiddleware,
     secret_key=SESSION_SECRET,
+    max_age=30 * 24 * 3600,
     same_site="lax",
     https_only=BASE_URL.startswith("https://")
     and not BASE_URL.startswith(("http://localhost", "http://127.0.0.1")),
@@ -145,9 +146,18 @@ async def custom_http_exception_handler(
             headers=exc.headers,
         )
 
+    from admin.settings_store import get_site_config
+
+    try:
+        site_cfg = await get_site_config()
+    except Exception:
+        site_cfg = {"site_name": SITE_NAME, "accent_color": "sky"}
+
     context = {
         "request": request,
-        "site_name": SITE_NAME,
+        "site_name": site_cfg["site_name"],
+        "accent_color": site_cfg["accent_color"],
+        "is_admin": bool(request.session.get("admin_id")) if "session" in request.scope else False,
         "title": "Đã xảy ra lỗi",
         "message": exc.detail,
         "hint": None,

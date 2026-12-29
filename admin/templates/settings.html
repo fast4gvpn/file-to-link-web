@@ -1,27 +1,89 @@
 <!-- Copyright 2025 Aman. Licensed under the Apache License, Version 2.0. -->
 {% extends "base.html" %}
 {% set page = "settings" %}
-{% block title %}Cài đặt hệ thống{% endblock %}
+{% block title %}Cài đặt & Tùy biến{% endblock %}
 {% block content %}
-  <h1>Cài đặt TeleDrive</h1>
+  <h1>Cài đặt &amp; Tùy biến {{ site_name }}</h1>
+  {% if saved %}
+    <div class="notice-strip notice-success">Đã lưu cài đặt giao diện và hệ thống thành công.</div>
+  {% endif %}
+
   <section class="setting">
-    <h2>Lưu trữ</h2>
-    <dl class="numbers panel">
-      <div><dt>Dung lượng đã dùng</dt><dd>{{ (used_bytes / (1024**2)) | round(2) }} <small>MB</small></dd></div>
-      <div><dt>Tổng số tệp</dt><dd>{{ total_files }}</dd></div>
-      <div><dt>Tệp lớn nhất</dt><dd>{{ (largest_file / (1024**2)) | round(2) }} <small>MB</small></dd></div>
-    </dl>
+    <div>
+      <h2>Tổng quan lưu trữ</h2>
+      <p class="hint" style="margin-top:6px;">Thống kê gộp cả Kho cá nhân Admin ({{ admin_files }} tệp) và Tệp người dùng ({{ user_files }} tệp).</p>
+    </div>
+    <div class="panel">
+      <dl class="numbers">
+        <div><dt>Tổng dung lượng</dt><dd>{{ used_human }}</dd></div>
+        <div><dt>Tổng số tệp</dt><dd>{{ total_files }}</dd></div>
+        <div><dt>Tệp lớn nhất</dt><dd>{{ largest_human }}</dd></div>
+      </dl>
+      <div class="breakdown-list">
+        {% for b in breakdown %}
+          <div class="breakdown-row">
+            <div class="breakdown-meta">
+              <span class="cat-chip cat-{{ b.key }}">{{ b.label }}</span>
+              <span>{{ b.count }} tệp · <strong>{{ b.size_human }}</strong> ({{ b.pct }}%)</span>
+            </div>
+            <div class="progress-track">
+              <div class="progress-bar bar-{{ b.key }}" style="width: {{ b.pct }}%"></div>
+            </div>
+          </div>
+        {% endfor %}
+      </div>
+    </div>
   </section>
+
   <section class="setting">
-    <h2>Dọn dẹp tự động</h2>
-    <form class="panel" method="post" action="/admin/settings/save">
-      <label>
-        <input type="checkbox" name="cleanup_enabled" value="true" aria-describedby="cleanup-note"
-               {% if cleanup_enabled %}checked{% endif %}>
-        Tự động xóa các tệp đã hết hạn khỏi kho lưu trữ
+    <div>
+      <h2>Tùy biến giao diện &amp; quyền</h2>
+      <p class="hint" style="margin-top:6px;">Thay đổi tên trang, khẩu hiệu, màu chủ đạo và bật/tắt quyền upload của người dùng ngay lập tức.</p>
+    </div>
+    <form class="panel settings-form" method="post" action="/admin/settings/save">
+      <label for="site_name">Tên trang web</label>
+      <input id="site_name" type="text" name="site_name" value="{{ site_name }}" maxlength="40" required>
+
+      <label for="site_tagline">Khẩu hiệu / Mô tả trang chủ</label>
+      <input id="site_tagline" type="text" name="site_tagline" value="{{ site_tagline }}" maxlength="220">
+
+      <label>Màu chủ đạo giao diện</label>
+      <div class="accent-picker">
+        {% for key, label, hex in [
+          ('sky', 'Xanh trời', '#0284c7'),
+          ('indigo', 'Tím hiện đại', '#6366f1'),
+          ('emerald', 'Xanh ngọc', '#10b981'),
+          ('amber', 'Cam năng động', '#f59e0b'),
+          ('rose', 'Hồng nổi bật', '#f43f5e')
+        ] %}
+          <label class="accent-option">
+            <input type="radio" name="accent_color" value="{{ key }}" {% if accent_color == key %}checked{% endif %}
+                   onchange="document.documentElement.dataset.accent = this.value">
+            <span class="accent-swatch" style="background: {{ hex }};"></span>
+            <span>{{ label }}</span>
+          </label>
+        {% endfor %}
+      </div>
+
+      <label class="chk-inline" style="margin-top: 18px;">
+        <input type="checkbox" name="allow_user_upload" value="true" {% if allow_user_upload %}checked{% endif %}>
+        Cho phép khách và người dùng tải tệp lên ở trang chủ
       </label>
-      <p id="cleanup-note">Liên kết hết hạn sẽ luôn ngừng hoạt động ngay cả khi tắt dọn dẹp tự động.</p>
-      <button class="primary">Lưu cài đặt</button>
+      <p>Nếu tắt, chỉ Admin mới có quyền tải tệp trong Kho cá nhân Admin.</p>
+
+      <label class="chk-inline">
+        <input type="checkbox" name="allow_user_tg_login" value="true" {% if allow_user_tg_login %}checked{% endif %}>
+        Cho phép người dùng tự đăng nhập tài khoản Telegram để quản lý kho tệp riêng
+      </label>
+      <p>Khi bật, người dùng có thể tùy chọn đăng nhập Telegram (lưu cookie 30 ngày) để tự quản lý kho tệp của họ, còn không đăng nhập vẫn upload bình thường.</p>
+
+      <label class="chk-inline">
+        <input type="checkbox" name="cleanup_enabled" value="true" {% if cleanup_enabled %}checked{% endif %}>
+        Tự động dọn dẹp các tệp đã hết hạn TTL
+      </label>
+      <p>Liên kết hết hạn sẽ luôn ngừng hoạt động ngay cả khi tắt dọn dẹp tự động.</p>
+
+      <button class="primary btn-lg">Lưu tất cả cài đặt</button>
     </form>
   </section>
 {% endblock %}

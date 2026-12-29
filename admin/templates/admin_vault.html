@@ -1,0 +1,261 @@
+{% extends "base.html" %}
+{% set page = "vault" %}
+{% block title %}Kho cá nhân Admin{% endblock %}
+{% block head_extra %}
+  <script defer src="/static/js/web.js?v=8"></script>
+{% endblock %}
+{% block content %}
+  <section class="hero-banner hero-admin">
+    <div class="hero-text">
+      <div class="mode-badges">
+        <span class="badge badge-web">Kho lưu trữ riêng Admin</span>
+        {% if tg_account %}
+          <span class="badge badge-tg">Telegram: {{ tg_account.first_name }}{% if tg_account.username %} (@{{ tg_account.username }}){% endif %}</span>
+        {% else %}
+          <span class="badge badge-warn">Chưa kết nối Telegram (đang lưu máy chủ cục bộ)</span>
+        {% endif %}
+      </div>
+      <h1>Kho dữ liệu cá nhân Admin</h1>
+      <p class="subtitle">Tách biệt hoàn toàn với tệp của người dùng. Tự động phân loại định dạng gọn gàng, hỗ trợ thư mục riêng, ghim tệp, chế độ riêng tư và tự động nối lại khi mất mạng.</p>
+    </div>
+    <div class="stat-grid">
+      <div class="stat-card"><dt>Tệp của Admin</dt><dd id="stat-active">{{ stats.total_files if stats else 0 }}</dd></div>
+      <div class="stat-card"><dt>Dung lượng</dt><dd>{{ used_human }}</dd></div>
+      <div class="stat-card"><dt>Đang công khai</dt><dd>{{ stats.public_files if stats else 0 }}</dd></div>
+      <div class="stat-card"><dt>Tổng lượt tải</dt><dd>{{ stats.total_downloads if stats else 0 }}</dd></div>
+    </div>
+  </section>
+
+  {% if not tg_account %}
+    <div class="notice-strip">
+      <span>Muốn đẩy thẳng tệp nặng lên đám mây Telegram thay vì ổ đĩa local?</span>
+      <a href="/admin/telegram" class="primary">Kết nối tài khoản Telegram ngay</a>
+    </div>
+  {% endif %}
+
+  <!-- Thẻ phân loại định dạng trực quan -->
+  <section class="cat-cards" aria-label="Phân loại theo định dạng">
+    {% for key, label in category_labels.items() %}
+      <a href="/admin/?cat={{ key }}&folder={{ current_folder|urlencode }}&sort={{ current_sort }}&q={{ query|urlencode }}"
+         class="cat-card cat-{{ key }} {% if current_cat == key %}is-active{% endif %}">
+        <div class="cat-dot"></div>
+        <div class="cat-info">
+          <strong>{{ label }}</strong>
+          <span>{{ cat_stats[key].count }} tệp · {{ cat_stats[key].size_human }}</span>
+        </div>
+      </a>
+    {% endfor %}
+  </section>
+
+  <div class="vault-layout">
+    <!-- Cột trái: Quản lý thư mục riêng -->
+    <aside class="panel folder-sidebar" aria-label="Thư mục cá nhân">
+      <div class="sidebar-head">
+        <h2>Thư mục</h2>
+      </div>
+      <ul class="folder-list" id="admin-folder-list">
+        <li>
+          <a href="/admin/?cat={{ current_cat }}&folder=all&sort={{ current_sort }}&q={{ query|urlencode }}"
+             class="folder-item {% if current_folder == 'all' %}is-active{% endif %}">
+            <span>Tất cả thư mục</span>
+            <span class="pill-count">{{ cat_stats.all.count }}</span>
+          </a>
+        </li>
+        {% for fl in folders %}
+          <li class="folder-row">
+            <a href="/admin/?cat={{ current_cat }}&folder={{ fl.name|urlencode }}&sort={{ current_sort }}&q={{ query|urlencode }}"
+               class="folder-item {% if current_folder == fl.name %}is-active{% endif %}">
+              <span>{{ fl.name }}</span>
+              <span class="pill-count">{{ fl.count }}</span>
+            </a>
+            {% if fl.name != 'Mặc định' %}
+              <button type="button" class="folder-del-btn" data-folder-del="{{ fl.name }}" title="Xóa thư mục">×</button>
+            {% endif %}
+          </li>
+        {% endfor %}
+      </ul>
+      <form id="new-folder-form" class="new-folder-form">
+        <input type="text" id="new-folder-input" placeholder="Tên thư mục mới..." maxlength="50" required>
+        <button type="submit" class="primary">Tạo</button>
+      </form>
+    </aside>
+
+    <!-- Cột phải: Upload + Danh sách tệp chuyên nghiệp -->
+    <div class="vault-main">
+      <!-- Khung upload dành riêng cho Admin -->
+      <section class="panel upload-panel" aria-label="Tải tệp vào Kho Admin" data-upload-space="admin">
+        <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Kéo thả hoặc chọn tệp tải lên Kho Admin">
+          <input type="file" id="file-input" multiple hidden>
+          <div class="dropzone-icon" aria-hidden="true">
+            <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+              <polyline points="17 8 12 3 7 8"/>
+              <line x1="12" y1="3" x2="12" y2="15"/>
+            </svg>
+          </div>
+          <h2>Kéo thả tệp vào Kho cá nhân Admin (không giới hạn dung lượng)</h2>
+          <p class="hint">Tự phân loại định dạng · Tự động tạm dừng khi mất mạng và tải tiếp khi có mạng trở lại.</p>
+          <button type="button" id="pick-files-btn" class="primary">Chọn tệp để lưu</button>
+        </div>
+
+        <div class="upload-options-grid">
+          <div class="opt-field">
+            <label for="upload-folder-select">Lưu vào thư mục:</label>
+            <select id="upload-folder-select">
+              {% for fl in folders %}
+                <option value="{{ fl.name }}" {% if current_folder == fl.name %}selected{% endif %}>{{ fl.name }}</option>
+              {% endfor %}
+            </select>
+          </div>
+          <div class="opt-field">
+            <label for="upload-visibility-select">Quyền truy cập:</label>
+            <select id="upload-visibility-select">
+              <option value="true" selected>Công khai (có thể chia sẻ link)</option>
+              <option value="false">Riêng tư (chỉ mình Admin xem &amp; tải)</option>
+            </select>
+          </div>
+          <div class="opt-field">
+            <label for="upload-note-input">Ghi chú nhanh:</label>
+            <input type="text" id="upload-note-input" placeholder="Ví dụ: Bản backup tháng 12..." maxlength="200">
+          </div>
+        </div>
+
+        <div class="ttl-bar">
+          <span class="ttl-label">Hết hạn link:</span>
+          <div class="ttl-pills" role="radiogroup">
+            <button type="button" class="pill is-active" data-ttl="0">Vĩnh viễn</button>
+            <button type="button" class="pill" data-ttl="1800">30 phút</button>
+            <button type="button" class="pill" data-ttl="7200">2 giờ</button>
+            <button type="button" class="pill" data-ttl="86400">1 ngày</button>
+            <button type="button" class="pill" data-ttl="604800">7 ngày</button>
+          </div>
+          <div class="ttl-custom">
+            <label for="custom-ttl-min">Khác (phút):</label>
+            <input type="number" id="custom-ttl-min" min="0" max="525600" placeholder="0 = vĩnh viễn">
+          </div>
+        </div>
+
+        <div id="upload-queue" class="upload-queue" hidden></div>
+        <div id="upload-results" class="upload-results" hidden></div>
+      </section>
+
+      <!-- Thanh tìm kiếm, lọc, đổi chế độ xem & xóa hàng loạt -->
+      <section class="panel library">
+        <div class="toolbar">
+          <form class="toolbar-search" method="get" action="/admin/">
+            <input type="hidden" name="cat" value="{{ current_cat }}">
+            <input type="hidden" name="folder" value="{{ current_folder }}">
+            <input type="search" name="q" value="{{ query }}" placeholder="Tìm theo tên tệp hoặc ghi chú...">
+            <select name="sort" onchange="this.form.submit()" aria-label="Sắp xếp">
+              <option value="newest" {% if current_sort == 'newest' %}selected{% endif %}>Mới nhất</option>
+              <option value="size" {% if current_sort == 'size' %}selected{% endif %}>Dung lượng lớn nhất</option>
+              <option value="downloads" {% if current_sort == 'downloads' %}selected{% endif %}>Lượt tải nhiều nhất</option>
+              <option value="name" {% if current_sort == 'name' %}selected{% endif %}>Tên A → Z</option>
+            </select>
+            <button class="primary">Lọc</button>
+            {% if query or current_cat != 'all' or current_folder != 'all' %}
+              <a href="/admin/" class="btn-outline">Đặt lại</a>
+            {% endif %}
+          </form>
+          <div class="view-switcher">
+            <button type="button" class="btn-outline view-mode-btn is-active" data-view="list">Danh sách</button>
+            <button type="button" class="btn-outline view-mode-btn" data-view="grid">Dạng lưới</button>
+          </div>
+        </div>
+
+        <div id="bulk-bar" class="bulk-bar" hidden>
+          <span>Đã chọn <strong id="bulk-count">0</strong> tệp</span>
+          <div>
+            <button type="button" id="bulk-clear-btn" class="btn-outline">Bỏ chọn</button>
+            <button type="button" id="bulk-delete-btn" class="danger-solid">Xóa đã chọn</button>
+          </div>
+        </div>
+
+        <div id="vault-files-container" class="files-view view-list">
+          {% if files %}
+            <div class="file-list-head">
+              <label class="chk-wrap"><input type="checkbox" id="select-all-files"></label>
+              <span>Tên tệp &amp; phân loại</span>
+              <span>Thư mục</span>
+              <span>Kích thước</span>
+              <span>Trạng thái</span>
+              <span class="ta-right">Thao tác</span>
+            </div>
+            <div id="recent-tbody" class="file-items">
+              {% for f in files %}
+                <article class="file-card cat-{{ f.category }} {% if f.pinned %}is-pinned{% endif %}" data-file-row="{{ f.file_id }}">
+                  <label class="chk-wrap">
+                    <input type="checkbox" class="file-select-chk" value="{{ f.file_id }}">
+                  </label>
+                  <div class="file-main">
+                    <span class="extension ext-{{ f.category }}">{{ f.ext }}</span>
+                    <div class="file-meta-col">
+                      <div class="file-title-line">
+                        {% if f.pinned %}<span class="pin-tag">Ghim</span>{% endif %}
+                        <a href="/f/{{ f.file_id }}" class="file-link"><bdi>{{ f.name }}</bdi></a>
+                      </div>
+                      <div class="file-sub">
+                        <span class="cat-chip cat-{{ f.category }}">{{ f.category_label }}</span>
+                        <span>{{ f.downloads }} lượt tải</span>
+                        <span>{{ f.created_human }}</span>
+                        {% if f.note %}<span class="note-preview">{{ f.note }}</span>{% endif %}
+                      </div>
+                    </div>
+                  </div>
+                  <div class="file-folder-col"><span class="folder-pill">{{ f.folder }}</span></div>
+                  <div class="file-size-col">{{ f.size_human }}</div>
+                  <div class="file-vis-col">
+                    {% if f.is_public %}
+                      <span class="vis-public">Công khai</span>
+                    {% else %}
+                      <span class="vis-private">Riêng tư</span>
+                    {% endif %}
+                  </div>
+                  <div class="file-ops">
+                    <button type="button" class="copy-btn" data-copy="{{ f.download_url }}">Copy link</button>
+                    <button type="button" class="pin-file-btn" data-file-id="{{ f.file_id }}" data-pinned="{{ '1' if f.pinned else '0' }}">{{ 'Bỏ ghim' if f.pinned else 'Ghim' }}</button>
+                    <button type="button" class="edit-file-btn"
+                      data-file-id="{{ f.file_id }}"
+                      data-name="{{ f.name }}"
+                      data-folder="{{ f.folder }}"
+                      data-note="{{ f.note }}"
+                      data-public="{{ '1' if f.is_public else '0' }}">Sửa</button>
+                    <button type="button" class="danger delete-own-btn" data-file-id="{{ f.file_id }}" data-file-name="{{ f.name }}">Xóa</button>
+                  </div>
+                </article>
+              {% endfor %}
+            </div>
+          {% else %}
+            <p class="empty" id="recent-empty">Chưa có tệp nào trong bộ lọc này. Hãy kéo thả tệp ở khung phía trên để lưu vào Kho cá nhân Admin.</p>
+          {% endif %}
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <!-- Modal chỉnh sửa tên / thư mục / ghi chú / quyền chia sẻ -->
+  <dialog id="edit-file-dialog" class="modal-dialog">
+    <form id="edit-file-form" method="dialog" class="modal-card">
+      <h2>Chỉnh sửa thông tin tệp</h2>
+      <input type="hidden" id="edit-file-id">
+      <label for="edit-file-name">Tên tệp</label>
+      <input type="text" id="edit-file-name" required>
+      <label for="edit-file-folder">Thư mục</label>
+      <select id="edit-file-folder">
+        {% for fl in folders %}
+          <option value="{{ fl.name }}">{{ fl.name }}</option>
+        {% endfor %}
+      </select>
+      <label for="edit-file-note">Ghi chú</label>
+      <input type="text" id="edit-file-note" maxlength="300" placeholder="Ghi chú ngắn cho tệp...">
+      <label class="chk-inline">
+        <input type="checkbox" id="edit-file-public">
+        Cho phép người ngoài tải qua đường dẫn công khai
+      </label>
+      <div class="modal-actions">
+        <button type="button" id="edit-cancel-btn" class="btn-outline">Hủy</button>
+        <button type="submit" class="primary">Lưu thay đổi</button>
+      </div>
+    </form>
+  </dialog>
+{% endblock %}

@@ -24,7 +24,24 @@ from typing import Any, Optional
 from config import AWS_ENDPOINT_URL, AWS_S3_BUCKET_NAME, DATABASE_URL, DB_BACKEND, STORAGE_BACKEND
 
 DATETIME_COLUMNS = {"expires_at", "created_at", "started_at"}
-BOOL_COLUMNS = {"expired", "delete_pending", "is_active"}
+BOOL_COLUMNS = {"expired", "delete_pending", "is_active", "pinned", "is_public"}
+
+CATEGORY_MAP = {
+    "video": {"mp4", "mkv", "mov", "avi", "webm", "m4v", "flv", "wmv", "ts", "ogv", "3gp"},
+    "image": {"jpg", "jpeg", "png", "gif", "webp", "svg", "bmp", "avif", "heic", "ico", "raw", "psd", "tiff"},
+    "audio": {"mp3", "wav", "flac", "aac", "ogg", "m4a", "opus", "wma", "aiff"},
+    "document": {"pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "csv", "json", "xml", "epub", "rtf", "odt"},
+    "archive": {"zip", "rar", "7z", "tar", "gz", "bz2", "xz", "iso", "dmg", "apk", "ipa", "exe", "msi", "deb", "rpm", "pkg"},
+}
+
+
+def classify_filename(name: str) -> str:
+    ext = name.rsplit(".", 1)[-1].lower() if "." in (name or "") else ""
+    for cat, exts in CATEGORY_MAP.items():
+        if ext in exts:
+            return cat
+    return "other"
+
 
 CREATE_FILES_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS files (
@@ -46,6 +63,12 @@ END WHERE backend IS NULL;
 ALTER TABLE files ADD COLUMN IF NOT EXISTS delete_pending BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE files ADD COLUMN IF NOT EXISTS storage_target TEXT;
 ALTER TABLE files ADD COLUMN IF NOT EXISTS owner_account_id INTEGER NULL;
+ALTER TABLE files ADD COLUMN IF NOT EXISTS space TEXT NOT NULL DEFAULT 'user';
+ALTER TABLE files ADD COLUMN IF NOT EXISTS folder TEXT NOT NULL DEFAULT 'Mặc định';
+ALTER TABLE files ADD COLUMN IF NOT EXISTS category TEXT NOT NULL DEFAULT 'other';
+ALTER TABLE files ADD COLUMN IF NOT EXISTS note TEXT NOT NULL DEFAULT '';
+ALTER TABLE files ADD COLUMN IF NOT EXISTS pinned BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE files ADD COLUMN IF NOT EXISTS is_public BOOLEAN NOT NULL DEFAULT TRUE;
 
 CREATE TABLE IF NOT EXISTS pending_uploads (
     file_id TEXT PRIMARY KEY,
@@ -57,8 +80,8 @@ CREATE TABLE IF NOT EXISTS pending_uploads (
 ALTER TABLE pending_uploads ADD COLUMN IF NOT EXISTS storage_target TEXT;
 ALTER TABLE pending_uploads ADD COLUMN IF NOT EXISTS multipart_id TEXT;
 
-CREATE INDEX IF NOT EXISTS idx_files_expires
-ON files (expires_at);
+CREATE INDEX IF NOT EXISTS idx_files_expires ON files (expires_at);
+CREATE INDEX IF NOT EXISTS idx_files_space ON files (space, category, folder);
 """
 
 CREATE_ADMINS_TABLE_SQL = """
@@ -82,9 +105,32 @@ CREATE TABLE IF NOT EXISTS tg_accounts (
     session_string TEXT NOT NULL,
     storage_chat_id TEXT NOT NULL DEFAULT 'me',
     storage_chat_title TEXT NOT NULL DEFAULT 'Tin nhắn đã lưu (Saved Messages)',
+    user_storage_chat_id TEXT NOT NULL DEFAULT 'me',
+    user_storage_chat_title TEXT NOT NULL DEFAULT 'Tin nhắn đã lưu (Saved Messages)',
+    role TEXT NOT NULL DEFAULT 'admin',
     is_active BOOLEAN NOT NULL DEFAULT TRUE,
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+ALTER TABLE tg_accounts ADD COLUMN IF NOT EXISTS user_storage_chat_id TEXT NOT NULL DEFAULT 'me';
+ALTER TABLE tg_accounts ADD COLUMN IF NOT EXISTS user_storage_chat_title TEXT NOT NULL DEFAULT 'Tin nhắn đã lưu (Saved Messages)';
+ALTER TABLE tg_accounts ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'admin';
+"""
+
+CREATE_FOLDERS_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS folders (
+    id SERIAL PRIMARY KEY,
+    space TEXT NOT NULL DEFAULT 'admin',
+    name TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(space, name)
+);
+INSERT INTO folders (space, name) VALUES
+  ('admin', 'Mặc định'),
+  ('admin', 'Video & Phim'),
+  ('admin', 'Hình ảnh'),
+  ('admin', 'Tài liệu'),
+  ('admin', 'Phần mềm & Backup')
+ON CONFLICT (space, name) DO NOTHING;
 """
 
 CREATE_SETTINGS_TABLE_SQL = """
@@ -97,7 +143,12 @@ CREATE TABLE IF NOT EXISTS settings (
 INSERT_DEFAULT_SETTINGS_SQL = """
 INSERT INTO settings (key, value) VALUES
   ('default_max_downloads', '0'),
-  ('cleanup_enabled', 'true')
+  ('cleanup_enabled', 'true'),
+  ('site_name', 'TeleDrive'),
+  ('site_tagline', 'Kho lưu trữ đám mây không giới hạn qua Telegram — tải siêu tốc, tự động nối lại khi mất mạng.'),
+  ('accent_color', 'sky'),
+  ('allow_user_upload', 'true'),
+  ('allow_user_tg_login', 'true')
 ON CONFLICT (key) DO NOTHING;
 """
 
@@ -113,7 +164,13 @@ CREATE TABLE IF NOT EXISTS files (
     backend TEXT NOT NULL DEFAULT 'local',
     delete_pending INTEGER NOT NULL DEFAULT 0,
     storage_target TEXT NOT NULL,
-    owner_account_id INTEGER NULL
+    owner_account_id INTEGER NULL,
+    space TEXT NOT NULL DEFAULT 'user',
+    folder TEXT NOT NULL DEFAULT 'Mặc định',
+    category TEXT NOT NULL DEFAULT 'other',
+    note TEXT NOT NULL DEFAULT '',
+    pinned INTEGER NOT NULL DEFAULT 0,
+    is_public INTEGER NOT NULL DEFAULT 1
 );
 
 CREATE TABLE IF NOT EXISTS pending_uploads (
@@ -143,8 +200,19 @@ CREATE TABLE IF NOT EXISTS tg_accounts (
     session_string TEXT NOT NULL,
     storage_chat_id TEXT NOT NULL DEFAULT 'me',
     storage_chat_title TEXT NOT NULL DEFAULT 'Tin nhắn đã lưu (Saved Messages)',
+    user_storage_chat_id TEXT NOT NULL DEFAULT 'me',
+    user_storage_chat_title TEXT NOT NULL DEFAULT 'Tin nhắn đã lưu (Saved Messages)',
+    role TEXT NOT NULL DEFAULT 'admin',
     is_active INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now'))
+);
+
+CREATE TABLE IF NOT EXISTS folders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    space TEXT NOT NULL DEFAULT 'admin',
+    name TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now')),
+    UNIQUE(space, name)
 );
 
 CREATE TABLE IF NOT EXISTS settings (
@@ -155,10 +223,22 @@ CREATE TABLE IF NOT EXISTS settings (
 CREATE INDEX IF NOT EXISTS idx_files_expires ON files (expires_at);
 CREATE INDEX IF NOT EXISTS idx_files_created ON files (created_at);
 
+INSERT OR IGNORE INTO folders (space, name) VALUES
+  ('admin', 'Mặc định'),
+  ('admin', 'Video & Phim'),
+  ('admin', 'Hình ảnh'),
+  ('admin', 'Tài liệu'),
+  ('admin', 'Phần mềm & Backup');
+
 INSERT OR IGNORE INTO settings (key, value) VALUES
   ('default_max_downloads', '0'),
   ('cleanup_enabled', 'true'),
-  ('storage_target', 'per-file');
+  ('storage_target', 'per-file'),
+  ('site_name', 'TeleDrive'),
+  ('site_tagline', 'Kho lưu trữ đám mây không giới hạn qua Telegram — tải siêu tốc, tự động nối lại khi mất mạng.'),
+  ('accent_color', 'sky'),
+  ('allow_user_upload', 'true'),
+  ('allow_user_tg_login', 'true');
 """
 
 
@@ -280,9 +360,28 @@ class SQLitePool:
         self._conn.execute("PRAGMA synchronous=NORMAL;")
         self._conn.execute("PRAGMA foreign_keys=ON;")
         self._conn.executescript(SQLITE_SCHEMA_SQL)
+
         cols = {row[1] for row in self._conn.execute("PRAGMA table_info(files)").fetchall()}
-        if "owner_account_id" not in cols:
-            self._conn.execute("ALTER TABLE files ADD COLUMN owner_account_id INTEGER NULL")
+        migrations = [
+            ("owner_account_id", "ALTER TABLE files ADD COLUMN owner_account_id INTEGER NULL"),
+            ("space", "ALTER TABLE files ADD COLUMN space TEXT NOT NULL DEFAULT 'user'"),
+            ("folder", "ALTER TABLE files ADD COLUMN folder TEXT NOT NULL DEFAULT 'Mặc định'"),
+            ("category", "ALTER TABLE files ADD COLUMN category TEXT NOT NULL DEFAULT 'other'"),
+            ("note", "ALTER TABLE files ADD COLUMN note TEXT NOT NULL DEFAULT ''"),
+            ("pinned", "ALTER TABLE files ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0"),
+            ("is_public", "ALTER TABLE files ADD COLUMN is_public INTEGER NOT NULL DEFAULT 1"),
+        ]
+        for col, ddl in migrations:
+            if col not in cols:
+                self._conn.execute(ddl)
+        tg_cols = {row[1] for row in self._conn.execute("PRAGMA table_info(tg_accounts)").fetchall()}
+        if "user_storage_chat_id" not in tg_cols:
+            self._conn.execute("ALTER TABLE tg_accounts ADD COLUMN user_storage_chat_id TEXT NOT NULL DEFAULT 'me'")
+        if "user_storage_chat_title" not in tg_cols:
+            self._conn.execute("ALTER TABLE tg_accounts ADD COLUMN user_storage_chat_title TEXT NOT NULL DEFAULT 'Tin nhắn đã lưu (Saved Messages)'")
+        if "role" not in tg_cols:
+            self._conn.execute("ALTER TABLE tg_accounts ADD COLUMN role TEXT NOT NULL DEFAULT 'admin'")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_files_space ON files (space, category, folder)")
         self._conn.commit()
         self._lock = asyncio.Lock()
 
@@ -356,7 +455,6 @@ async def migrate_storage(conn):
 
 
 def _sanitize_postgres_dsn(dsn: str) -> tuple[str, Optional[str]]:
-    """Strip unsupported query params (e.g. Neon's channel_binding) for asyncpg."""
     from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
     parts = urlsplit(dsn)
@@ -417,15 +515,8 @@ class Database:
             except Exception as exc:
                 print(
                     f"WARNING: Could not connect to PostgreSQL ({exc}). "
-                    "Falling back to local SQLite so TeleDrive stays online. "
-                    "Check DATABASE_URL in your environment variables."
+                    "Falling back to local SQLite so TeleDrive stays online."
                 )
-
-        if is_placeholder:
-            print(
-                "WARNING: DATABASE_URL is still using an example placeholder (ep-xxx / user:password). "
-                "Falling back to local SQLite. Replace DATABASE_URL with your real Neon PostgreSQL URL."
-            )
 
         db_path = cls._sqlite_fallback_path()
         cls.pool = SQLitePool(db_path)
@@ -438,6 +529,7 @@ class Database:
             await conn.execute(CREATE_FILES_TABLE_SQL)
             await conn.execute(CREATE_ADMINS_TABLE_SQL)
             await conn.execute(CREATE_TG_ACCOUNTS_TABLE_SQL)
+            await conn.execute(CREATE_FOLDERS_TABLE_SQL)
             await conn.execute(CREATE_SETTINGS_TABLE_SQL)
             await conn.execute(INSERT_DEFAULT_SETTINGS_SQL)
             await migrate_storage(conn)

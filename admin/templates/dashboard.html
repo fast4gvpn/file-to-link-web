@@ -1,31 +1,52 @@
 <!-- Copyright 2025 Aman. Licensed under the Apache License, Version 2.0. -->
 {% extends "base.html" %}
 {% set page = "dashboard" %}
-{% block title %}Quản trị thư viện tệp{% endblock %}
+{% block title %}Quản lý tệp người dùng{% endblock %}
 {% block head_extra %}
-  <script defer src="/static/js/web.js?v=5"></script>
+  <script defer src="/static/js/web.js?v=8"></script>
 {% endblock %}
 {% block content %}
-  <div class="overview">
-    <h1>Thư viện tệp TeleDrive</h1>
-    <dl class="numbers">
-      <div><dt>Tổng số tệp</dt><dd>{{ stats.total_files }}</dd></div>
-      <div><dt>Đang hoạt động</dt><dd>{{ stats.active_files }}</dd></div>
-      <div><dt>Tổng lượt tải</dt><dd>{{ stats.total_downloads }}</dd></div>
-    </dl>
-  </div>
+  <section class="hero-banner">
+    <div class="hero-text">
+      <div class="mode-badges">
+        <span class="badge badge-web">Không gian Người dùng</span>
+        <span class="badge badge-muted">Tách biệt với Kho Admin</span>
+      </div>
+      <h1>Quản lý tệp người dùng đã tải lên</h1>
+      <p class="subtitle">Theo dõi, lọc theo định dạng, tìm kiếm, vô hiệu hóa liên kết hoặc xóa các tệp do người dùng tải lên hệ thống.</p>
+    </div>
+    <div class="stat-grid">
+      <div class="stat-card"><dt>Tổng tệp user</dt><dd>{{ stats.total_files if stats else 0 }}</dd></div>
+      <div class="stat-card"><dt>Đang hoạt động</dt><dd>{{ stats.active_files if stats else 0 }}</dd></div>
+      <div class="stat-card"><dt>Tổng lượt tải</dt><dd>{{ stats.total_downloads if stats else 0 }}</dd></div>
+      <div class="stat-card"><dt>Dung lượng</dt><dd>{{ used_human }}</dd></div>
+    </div>
+  </section>
 
-  <section class="panel library" aria-label="Quản lý tệp">
-    <form class="search" role="search" action="/admin/" method="get">
-      <label for="q">Tìm kiếm tệp</label>
+  <section class="panel library" aria-label="Quản lý tệp người dùng">
+    <form class="search" role="search" action="/admin/users" method="get">
+      <label for="q">Tìm kiếm</label>
       <input type="search" id="q" name="q" value="{{ query }}" placeholder="Nhập tên tệp...">
-      <button class="primary">Tìm kiếm</button>
-      {% if query %}<a href="/admin/">Xóa lọc</a>{% endif %}
+      <select name="cat" aria-label="Lọc định dạng" style="max-width:180px;">
+        {% for key, label in category_labels.items() %}
+          <option value="{{ key }}" {% if current_cat == key %}selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+      </select>
+      <button class="primary">Lọc</button>
+      {% if query or current_cat != 'all' %}<a href="/admin/users" class="btn-outline">Xóa lọc</a>{% endif %}
     </form>
+
     {% if files %}
-      <table aria-label="Danh sách tệp">
+      <table aria-label="Danh sách tệp người dùng">
         <thead>
-          <tr><th>Tên tệp</th><th class="count">Lượt tải</th><th>Trạng thái</th><th class="actions">Thao tác</th></tr>
+          <tr>
+            <th>Tên tệp</th>
+            <th style="width:150px;">Người tải</th>
+            <th class="size-col">Kích thước</th>
+            <th class="count">Lượt tải</th>
+            <th style="width:120px;">Trạng thái</th>
+            <th class="actions">Thao tác</th>
+          </tr>
         </thead>
         <tbody>
           {% for f in files %}
@@ -33,14 +54,25 @@
               <th scope="row">
                 <div class="filename">
                   {% set ext = f.name.rsplit('.', 1)[-1] %}
-                  <span class="extension" aria-hidden="true">{{ ext|upper if '.' in f.name and 0 < ext|length <= 4 else 'TỆP' }}</span>
-                  {% if not f.expired %}
-                    <a href="/f/{{ f.file_id }}" class="file-link"><bdi>{{ f.name }}</bdi></a>
-                  {% else %}
-                    <bdi>{{ f.name }}</bdi>
-                  {% endif %}
+                  <span class="extension ext-{{ f.category or 'other' }}" aria-hidden="true">{{ ext|upper if '.' in f.name and 0 < ext|length <= 4 else 'TỆP' }}</span>
+                  <div>
+                    {% if not f.expired %}
+                      <a href="/f/{{ f.file_id }}" class="file-link"><bdi>{{ f.name }}</bdi></a>
+                    {% else %}
+                      <bdi>{{ f.name }}</bdi>
+                    {% endif %}
+                    <div class="file-sub"><span class="cat-chip cat-{{ f.category or 'other' }}">{{ f.category_label }}</span></div>
+                  </div>
                 </div>
               </th>
+              <td>
+                {% if f.owner_name %}
+                  <span>{{ f.owner_name }}{% if f.owner_username %} <small>(@{{ f.owner_username }})</small>{% endif %}</span>
+                {% else %}
+                  <span class="hint">Ẩn danh</span>
+                {% endif %}
+              </td>
+              <td class="size-col">{{ f.size_human }}</td>
               <td class="count">{{ f.downloads }}<span> lượt tải</span></td>
               <td>
                 {% if f.expired %}
@@ -54,15 +86,15 @@
               <td class="actions">
                 <div>
                   {% if not f.expired %}
-                    <button type="button" class="copy-btn" data-copy-path="/file/{{ f.file_id }}">Sao chép</button>
+                    <button type="button" class="copy-btn" data-copy-path="/file/{{ f.file_id }}">Copy</button>
                     <form method="post" action="/admin/file/{{ f.file_id }}/disable"
-                          data-confirm="Vô hiệu hóa liên kết của tệp {{ f.name }}? Tính năng dọn dẹp tự động có thể sẽ xóa tệp này.">
-                      <button aria-label="Vô hiệu hóa liên kết cho {{ f.name }}">Tắt link</button>
+                          data-confirm="Vô hiệu hóa liên kết của tệp {{ f.name }}?">
+                      <button>Tắt link</button>
                     </form>
                   {% endif %}
                   <form method="post" action="/admin/file/{{ f.file_id }}/delete"
-                        data-confirm="Xóa vĩnh viễn tệp {{ f.name }}? Hành động này không thể hoàn tác.">
-                    <button class="danger" aria-label="Xóa {{ f.name }}">Xóa</button>
+                        data-confirm="Xóa vĩnh viễn tệp {{ f.name }}?">
+                    <button class="danger">Xóa</button>
                   </form>
                 </div>
               </td>
@@ -70,21 +102,18 @@
           {% endfor %}
         </tbody>
       </table>
-      {% if files|length == 50 %}
-        <p class="limit">Đang hiển thị 50 tệp gần nhất. Hãy tìm theo tên để lọc chính xác hơn.</p>
-      {% endif %}
     {% else %}
-      <p class="empty">{{ 'Không tìm thấy tệp nào khớp với từ khóa.' if query else 'Chưa có tệp nào. Hãy tải tệp lên ở trang chủ TeleDrive.' }}</p>
+      <p class="empty">{{ 'Không tìm thấy tệp người dùng nào khớp bộ lọc.' if (query or current_cat != 'all') else 'Chưa có tệp nào do người dùng tải lên.' }}</p>
     {% endif %}
   </section>
 
   <div class="activity">
     {% for heading, items, field, empty in [
       ('Tải nhiều nhất', top_files, 'downloads', 'Chưa có lượt tải nào.'),
-      ('Tải lên gần đây', recent_files, 'created_at', 'Chưa có tệp nào được tải lên.'),
+      ('Tải lên gần đây', recent_files, 'created_at', 'Chưa có tệp nào.'),
       ('Sắp hết hạn', expiring_files, 'expires_at', 'Không có tệp nào sắp hết hạn.')
     ] %}
-      <section>
+      <section class="panel activity-card">
         <h2>{{ heading }}</h2>
         <ul>
           {% for item in items if field != 'downloads' or item.downloads %}
@@ -97,7 +126,7 @@
               {% endif %}
             </li>
           {% else %}
-            <li>{{ empty }}</li>
+            <li class="hint">{{ empty }}</li>
           {% endfor %}
         </ul>
       </section>
