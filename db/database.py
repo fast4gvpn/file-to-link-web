@@ -45,6 +45,7 @@ UPDATE files SET backend = CASE
 END WHERE backend IS NULL;
 ALTER TABLE files ADD COLUMN IF NOT EXISTS delete_pending BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE files ADD COLUMN IF NOT EXISTS storage_target TEXT;
+ALTER TABLE files ADD COLUMN IF NOT EXISTS owner_account_id INTEGER NULL;
 
 CREATE TABLE IF NOT EXISTS pending_uploads (
     file_id TEXT PRIMARY KEY,
@@ -111,7 +112,8 @@ CREATE TABLE IF NOT EXISTS files (
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now')),
     backend TEXT NOT NULL DEFAULT 'local',
     delete_pending INTEGER NOT NULL DEFAULT 0,
-    storage_target TEXT NOT NULL
+    storage_target TEXT NOT NULL,
+    owner_account_id INTEGER NULL
 );
 
 CREATE TABLE IF NOT EXISTS pending_uploads (
@@ -278,6 +280,9 @@ class SQLitePool:
         self._conn.execute("PRAGMA synchronous=NORMAL;")
         self._conn.execute("PRAGMA foreign_keys=ON;")
         self._conn.executescript(SQLITE_SCHEMA_SQL)
+        cols = {row[1] for row in self._conn.execute("PRAGMA table_info(files)").fetchall()}
+        if "owner_account_id" not in cols:
+            self._conn.execute("ALTER TABLE files ADD COLUMN owner_account_id INTEGER NULL")
         self._conn.commit()
         self._lock = asyncio.Lock()
 

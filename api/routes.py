@@ -32,7 +32,7 @@ from fastapi.templating import Jinja2Templates
 from starlette.background import BackgroundTask
 
 from app.client_ip import client_ip
-from app.state import TEMP_PREFIX, UPLOAD_DIR, s3
+from app.state import TEMP_PREFIX, UPLOAD_DIR, purge, s3
 from app.tg_storage import CLIENT_CHUNK_SIZE, TelegramAuthError, tg_drive
 from cache.redis import limited, redis_client
 from config import (
@@ -192,34 +192,35 @@ async def count_download(ip: str, file_id: str):
 async def home_page(request: Request):
     tg_account = await _get_logged_in_tg_account(request)
     is_admin = bool(request.session.get("admin_id"))
-    can_upload = WEB_UPLOAD_ENABLED and (
-        bool(tg_account)
-        or (STORAGE_BACKEND != "telegram" and (not REQUIRE_TG_LOGIN or is_admin))
-    )
+    can_upload = WEB_UPLOAD_ENABLED and bool(tg_account)
 
-    stats = await Database.pool.fetchrow(
-        """
-        SELECT
-          COUNT(*) AS total_files,
-          COALESCE(SUM(downloads), 0) AS total_downloads,
-          COALESCE(SUM(file_size), 0) AS used_bytes,
-          COUNT(*) FILTER (
-            WHERE expires_at IS NULL OR expires_at > NOW()
-          ) AS active_files
-        FROM files
-        """
-    )
-
+    stats = None
     recent_files = []
-    if tg_account or is_admin or not REQUIRE_TG_LOGIN:
+    if tg_account:
+        owner_id = int(tg_account["id"])
+        stats = await Database.pool.fetchrow(
+            """
+            SELECT
+              COUNT(*) AS total_files,
+              COALESCE(SUM(downloads), 0) AS total_downloads,
+              COALESCE(SUM(file_size), 0) AS used_bytes,
+              COUNT(*) FILTER (
+                WHERE expires_at IS NULL OR expires_at > NOW()
+              ) AS active_files
+            FROM files
+            WHERE owner_account_id=$1
+            """,
+            owner_id,
+        )
         recent_rows = await Database.pool.fetch(
             """
             SELECT file_id, name, file_size, downloads, backend, expires_at, created_at
             FROM files
-            WHERE expires_at IS NULL OR expires_at > NOW()
+            WHERE owner_account_id=$1 AND (expires_at IS NULL OR expires_at > NOW())
             ORDER BY created_at DESC
-            LIMIT 20
-            """
+            LIMIT 30
+            """,
+            owner_id,
         )
         base_url = get_public_base(request)
         recent_files = [serialize_file(dict(r), base_url) for r in recent_rows]
@@ -236,6 +237,7 @@ async def home_page(request: Request):
             "max_file_mb": MAX_FILE_MB,
             "can_upload": can_upload,
             "tg_account": tg_account,
+            "is_admin": is_admin,
             "has_env_api": bool(API_ID and API_HASH),
             "admin_enabled": ADMIN_ENABLED,
             "storage_backend": STORAGE_BACKEND,
@@ -255,6 +257,7 @@ async def tg_login_page(request: Request):
         {
             "request": request,
             "site_name": SITE_NAME,
+            "is_admin": bool(request.session.get("admin_id")),
             "has_env_api": bool(API_ID and API_HASH),
             "default_api_id": API_ID or "",
         },
@@ -457,8 +460,8 @@ async def tg_import_existing_message(request: Request, payload: dict[str, Any] =
 
     await Database.pool.execute(
         """
-        INSERT INTO files (file_id, path, backend, storage_target, name, file_size, expires_at, created_at)
-        VALUES ($1, $2, 'telegram', 'telegram:mtproto', $3, $4, $5, $6)
+        INSERT INTO files (file_id, path, backend, storage_target, name, file_size, expires_at, created_at, owner_account_id)
+        VALUES ($1, $2, 'telegram', 'telegram:mtproto', $3, $4, $5, $6, $7)
         """,
         file_id,
         json.dumps(manifest),
@@ -466,6 +469,7 @@ async def tg_import_existing_message(request: Request, payload: dict[str, Any] =
         size,
         expires_at,
         created_at,
+        int(acc["id"]),
     )
 
     base_url = get_public_base(request)
@@ -536,6 +540,7 @@ async def init_chunked_upload(request: Request, payload: dict[str, Any] = Body(.
         "received_bytes": 0,
         "ttl": ttl,
         "backend": effective_backend,
+        "owner_account_id": int(tg_account["id"]) if tg_account else None,
         "chunk_size": chunk_size,
         "parts": {},
         "lock": asyncio.Lock(),
@@ -579,6 +584,7 @@ async def init_chunked_upload(request: Request, payload: dict[str, Any] = Body(.
         "upload_id": upload_id,
         "file_id": file_id,
         "backend": effective_backend,
+        "owner_account_id": int(tg_account["id"]) if tg_account else None,
         "chunk_size": chunk_size,
         "total_chunks": max(1, math.ceil(total_size / chunk_size)),
     }
@@ -698,8 +704,8 @@ async def complete_chunked_upload(upload_id: str, request: Request):
         try:
             await Database.pool.execute(
                 """
-                INSERT INTO files (file_id, path, backend, storage_target, name, file_size, expires_at, created_at)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                INSERT INTO files (file_id, path, backend, storage_target, name, file_size, expires_at, created_at, owner_account_id)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
                 """,
                 session["file_id"],
                 stored_path,
@@ -709,6 +715,7 @@ async def complete_chunked_upload(upload_id: str, request: Request):
                 total_size,
                 expires_at,
                 created_at,
+                session.get("owner_account_id"),
             )
         except Exception:
             if backend == "local":
@@ -820,8 +827,8 @@ async def upload_file_web(
 
     await Database.pool.execute(
         """
-        INSERT INTO files (file_id, path, backend, storage_target, name, file_size, expires_at, created_at)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+        INSERT INTO files (file_id, path, backend, storage_target, name, file_size, expires_at, created_at, owner_account_id)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
         """,
         file_id,
         stored_path,
@@ -831,6 +838,7 @@ async def upload_file_web(
         total_size,
         expires_at,
         created_at,
+        int(tg_account["id"]) if tg_account else None,
     )
 
     base_url = get_public_base(request)
@@ -856,20 +864,58 @@ async def upload_file_web(
 async def list_recent_files(request: Request, limit: int = Query(20, ge=1, le=50)):
     tg_account = await _get_logged_in_tg_account(request)
     is_admin = bool(request.session.get("admin_id"))
-    if REQUIRE_TG_LOGIN and not tg_account and not is_admin:
+    if not tg_account and not is_admin:
         return {"files": []}
-    rows = await Database.pool.fetch(
-        """
-        SELECT file_id, name, file_size, downloads, backend, expires_at, created_at
-        FROM files
-        WHERE expires_at IS NULL OR expires_at > NOW()
-        ORDER BY created_at DESC
-        LIMIT $1
-        """,
-        limit,
-    )
+    if tg_account and not is_admin:
+        rows = await Database.pool.fetch(
+            """
+            SELECT file_id, name, file_size, downloads, backend, expires_at, created_at
+            FROM files
+            WHERE owner_account_id=$1 AND (expires_at IS NULL OR expires_at > NOW())
+            ORDER BY created_at DESC
+            LIMIT $2
+            """,
+            int(tg_account["id"]),
+            limit,
+        )
+    else:
+        rows = await Database.pool.fetch(
+            """
+            SELECT file_id, name, file_size, downloads, backend, expires_at, created_at
+            FROM files
+            WHERE expires_at IS NULL OR expires_at > NOW()
+            ORDER BY created_at DESC
+            LIMIT $1
+            """,
+            limit,
+        )
     base_url = get_public_base(request)
     return {"files": [serialize_file(dict(r), base_url) for r in rows]}
+
+
+@router.delete("/api/files/{file_id}")
+async def delete_own_file(file_id: str, request: Request):
+    tg_account = await _get_logged_in_tg_account(request)
+    is_admin = bool(request.session.get("admin_id"))
+    if not tg_account and not is_admin:
+        raise HTTPException(401, "Vui lòng đăng nhập để xóa tệp.")
+
+    row = await Database.pool.fetchrow(
+        "SELECT file_id, path, backend, owner_account_id FROM files WHERE file_id=$1",
+        file_id,
+    )
+    if not row:
+        raise HTTPException(404, "Không tìm thấy tệp.")
+
+    if not is_admin and row.get("owner_account_id") != int(tg_account["id"]):
+        raise HTTPException(403, "Bạn không có quyền xóa tệp của tài khoản khác.")
+
+    await Database.pool.execute(
+        "UPDATE files SET expires_at=NOW(), delete_pending=TRUE WHERE file_id=$1",
+        file_id,
+    )
+    await purge(file_id, row["path"], row.get("backend"))
+    return {"ok": True, "file_id": file_id}
 
 
 @router.get("/api/files/{file_id}")

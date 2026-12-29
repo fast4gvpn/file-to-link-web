@@ -2,7 +2,7 @@
 {% set page = "home" %}
 {% block title %}Kho lưu trữ đám mây Telegram{% endblock %}
 {% block head_extra %}
-  <script defer src="/static/js/web.js?v=6"></script>
+  <script defer src="/static/js/web.js?v=7"></script>
 {% endblock %}
 {% block content %}
   <div class="overview hero-overview">
@@ -11,19 +11,19 @@
         <span class="badge badge-web">TeleDrive</span>
         <span class="badge badge-tg">Không giới hạn dung lượng</span>
         {% if tg_account %}
-          <span class="badge badge-tg">Đã kết nối Telegram: {{ tg_account.first_name }}{% if tg_account.username %} (@{{ tg_account.username }}){% endif %}</span>
-        {% else %}
-          <span class="badge badge-muted">Chưa đăng nhập Telegram</span>
+          <span class="badge badge-tg">Đã kết nối: {{ tg_account.first_name }}{% if tg_account.username %} (@{{ tg_account.username }}){% endif %}</span>
         {% endif %}
       </div>
       <h1>Kho lưu trữ &amp; chia sẻ tệp qua Telegram</h1>
       <p class="subtitle">Tệp tải lên được đẩy trực tiếp vào tài khoản Telegram của bạn (tự động tách nhiều phần nếu &gt; 1.5 GB), không tốn ổ cứng máy chủ, chia sẻ link tải tốc độ cao cho mọi người.</p>
     </div>
-    <dl class="numbers">
-      <div><dt>Tệp chia sẻ</dt><dd id="stat-active">{{ stats.active_files if stats else 0 }}</dd></div>
-      <div><dt>Lượt tải</dt><dd id="stat-downloads">{{ stats.total_downloads if stats else 0 }}</dd></div>
-      <div><dt>Tổng dung lượng</dt><dd>{{ used_human }}</dd></div>
-    </dl>
+    {% if tg_account %}
+      <dl class="numbers">
+        <div><dt>Tệp của bạn</dt><dd id="stat-active">{{ stats.active_files if stats else 0 }}</dd></div>
+        <div><dt>Lượt tải</dt><dd id="stat-downloads">{{ stats.total_downloads if stats else 0 }}</dd></div>
+        <div><dt>Dung lượng</dt><dd>{{ used_human }}</dd></div>
+      </dl>
+    {% endif %}
   </div>
 
   {% if tg_account %}
@@ -37,7 +37,7 @@
         <div class="tg-account-actions">
           <select id="storage-target-select" aria-label="Chọn kênh hoặc nhóm lưu trữ" hidden></select>
           <button type="button" id="btn-load-dialogs" class="btn-outline">Đổi kênh lưu trữ</button>
-          <button type="button" id="btn-tg-logout" class="danger">Đăng xuất Telegram</button>
+          <button type="button" id="btn-tg-logout" class="danger">Đăng xuất</button>
         </div>
       </div>
     </section>
@@ -92,72 +92,66 @@
         <p class="empty">Bấm nút "Tải danh sách từ Telegram" để duyệt các tệp đang có trong kênh/Tin nhắn đã lưu của bạn.</p>
       </div>
     </section>
-  {% else %}
-    <!-- Màn hình mời đăng nhập Telegram -->
-    <section class="panel login-cta-panel">
-      <h2>Đăng nhập tài khoản Telegram để bắt đầu tải tệp lên</h2>
-      <p class="subtitle">
-        TeleDrive lưu toàn bộ tệp trực tiếp vào <strong>Tin nhắn đã lưu (Saved Messages)</strong> hoặc kênh riêng tư trong tài khoản Telegram của chính bạn — miễn phí dung lượng không giới hạn, tải tệp nhiều GB không cần ổ cứng server.
-      </p>
-      <p class="hint">Người nhận liên kết chia sẻ (<code>/f/...</code> và <code>/file/...</code>) <strong>không cần đăng nhập</strong> vẫn xem trước và tải về bình thường.</p>
-      <div class="share-actions" style="margin-top: 18px;">
-        <a href="/login" class="primary btn-lg">Đăng nhập bằng tài khoản Telegram</a>
-        {% if admin_enabled %}
-          <a href="/admin/" class="btn-outline btn-lg">Đăng nhập quản trị viên</a>
+
+    <!-- Danh sách tệp riêng của người dùng đang đăng nhập -->
+    <section class="panel library recent-section" aria-label="Tệp của bạn">
+      <div class="section-head">
+        <div>
+          <h2>Tệp đã chia sẻ của bạn</h2>
+          <p class="hint">Bấm vào tên tệp để mở trang chia sẻ &amp; xem trước trực tiếp, sao chép link hoặc xóa tệp.</p>
+        </div>
+      </div>
+
+      <div id="recent-list-wrap">
+        {% if recent_files %}
+          <table aria-label="Danh sách tệp của bạn">
+            <thead>
+              <tr>
+                <th>Tên tệp</th>
+                <th class="size-col">Kích thước</th>
+                <th class="count">Lượt tải</th>
+                <th class="actions">Thao tác</th>
+              </tr>
+            </thead>
+            <tbody id="recent-tbody">
+              {% for f in recent_files %}
+                <tr data-file-row="{{ f.file_id }}">
+                  <th scope="row">
+                    <div class="filename">
+                      {% set ext = f.name.rsplit('.', 1)[-1] %}
+                      <span class="extension" aria-hidden="true">{{ ext|upper if '.' in f.name and 0 < ext|length <= 4 else 'TỆP' }}</span>
+                      <a href="/f/{{ f.file_id }}" class="file-link"><bdi>{{ f.name }}</bdi></a>
+                    </div>
+                  </th>
+                  <td class="size-col">{{ f.size_human }}</td>
+                  <td class="count">{{ f.downloads }}<span> lượt tải</span></td>
+                  <td class="actions">
+                    <div>
+                      <button type="button" class="copy-btn" data-copy="{{ f.download_url }}">Sao chép</button>
+                      <a href="/file/{{ f.file_id }}" class="btn-dl">Tải về</a>
+                      <button type="button" class="danger delete-own-btn" data-file-id="{{ f.file_id }}" data-file-name="{{ f.name }}">Xóa</button>
+                    </div>
+                  </td>
+                </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        {% else %}
+          <p class="empty" id="recent-empty">Bạn chưa có tệp chia sẻ nào. Hãy kéo thả tệp ở khung phía trên để lưu lên Telegram và tạo link đầu tiên.</p>
         {% endif %}
       </div>
     </section>
-  {% endif %}
-
-  {% if recent_files or tg_account %}
-  <section class="panel library recent-section" aria-label="Liên kết đang chia sẻ">
-    <div class="section-head">
-      <div>
-        <h2>Liên kết đang hoạt động gần đây</h2>
-        <p class="hint">Bấm vào tên tệp để mở trang chia sẻ &amp; xem trước trực tiếp, hoặc sao chép nhanh link tải.</p>
+  {% else %}
+    <!-- Màn hình người dùng chưa đăng nhập (ẩn hoàn toàn mọi liên kết quản trị) -->
+    <section class="panel login-cta-panel">
+      <h2>Đăng nhập tài khoản Telegram để bắt đầu</h2>
+      <p class="subtitle">
+        Lưu toàn bộ tệp trực tiếp vào <strong>Tin nhắn đã lưu (Saved Messages)</strong> hoặc kênh riêng tư trong tài khoản Telegram của chính bạn — miễn phí dung lượng không giới hạn, chia sẻ link tải trực tiếp tốc độ cao.
+      </p>
+      <p class="hint">Người nhận liên kết chia sẻ không cần đăng nhập vẫn xem trước và tải về bình thường.</p>
+      <div class="share-actions" style="margin-top: 20px;">
+        <a href="/login" class="primary btn-lg">Đăng nhập bằng tài khoản Telegram</a>
       </div>
-      {% if admin_enabled %}
-        <a href="/admin/" class="btn-outline">Mở trang quản trị</a>
-      {% endif %}
-    </div>
-
-    <div id="recent-list-wrap">
-      {% if recent_files %}
-        <table aria-label="Danh sách tệp gần đây">
-          <thead>
-            <tr>
-              <th>Tên tệp</th>
-              <th class="size-col">Kích thước</th>
-              <th class="count">Lượt tải</th>
-              <th class="actions">Thao tác</th>
-            </tr>
-          </thead>
-          <tbody id="recent-tbody">
-            {% for f in recent_files %}
-              <tr>
-                <th scope="row">
-                  <div class="filename">
-                    {% set ext = f.name.rsplit('.', 1)[-1] %}
-                    <span class="extension" aria-hidden="true">{{ ext|upper if '.' in f.name and 0 < ext|length <= 4 else 'TỆP' }}</span>
-                    <a href="/f/{{ f.file_id }}" class="file-link"><bdi>{{ f.name }}</bdi></a>
-                  </div>
-                </th>
-                <td class="size-col">{{ f.size_human }}</td>
-                <td class="count">{{ f.downloads }}<span> lượt tải</span></td>
-                <td class="actions">
-                  <div>
-                    <button type="button" class="copy-btn" data-copy="{{ f.download_url }}">Sao chép</button>
-                    <a href="/file/{{ f.file_id }}" class="btn-dl">Tải về</a>
-                  </div>
-                </td>
-              </tr>
-            {% endfor %}
-          </tbody>
-        </table>
-      {% else %}
-        <p class="empty" id="recent-empty">Chưa có tệp chia sẻ nào. Hãy kéo thả tệp ở khung phía trên để lưu lên Telegram và tạo link đầu tiên.</p>
-      {% endif %}
-    </div>
-  </section>
+    </section>
   {% endif %}
 {% endblock %}

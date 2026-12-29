@@ -99,6 +99,7 @@ async def settings_page(
         {
             "request": request,
             "site_name": SITE_NAME,
+            "is_admin": True,
             "used_bytes": stats["used_bytes"],
             "total_files": stats["total_files"],
             "largest_file": stats["largest_file"],
@@ -193,6 +194,7 @@ async def dashboard(
         {
             "request": request,
             "site_name": SITE_NAME,
+            "is_admin": True,
             "stats": stats,
             "files": files,
             "top_files": top_files,

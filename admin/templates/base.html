@@ -5,8 +5,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% block title %}{% endblock %} | {{ site_name or 'TeleDrive' }}</title>
-  <link rel="stylesheet" href="/static/css/admin.css?v=6">
-  <script defer src="/static/js/admin.js?v=6"></script>
+  <link rel="stylesheet" href="/static/css/admin.css?v=7">
+  <script defer src="/static/js/admin.js?v=7"></script>
   {% block head_extra %}{% endblock %}
 </head>
 <body class="{{ page }}">
@@ -15,11 +15,11 @@
       <a href="/" class="brand-link"><strong class="brand">Tele<span>Drive</span></strong></a>
       <nav aria-label="Điều hướng chính">
         <a href="/" {% if page == 'home' %}aria-current="page"{% endif %}>Kho tệp</a>
-        {% if not tg_account %}
+        {% if not tg_account and page not in ('dashboard', 'settings', 'login') %}
           <a href="/login" {% if page == 'tg_login' %}aria-current="page"{% endif %}>Đăng nhập Telegram</a>
         {% endif %}
-        <a href="/admin/" {% if page == 'dashboard' %}aria-current="page"{% endif %}>Quản trị</a>
-        {% if page in ('dashboard', 'settings') %}
+        {% if is_admin or page in ('dashboard', 'settings') %}
+          <a href="/admin/" {% if page == 'dashboard' %}aria-current="page"{% endif %}>Quản trị</a>
           <a href="/admin/settings" {% if page == 'settings' %}aria-current="page"{% endif %}>Cài đặt</a>
         {% endif %}
       </nav>

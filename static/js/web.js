@@ -65,13 +65,41 @@
     }
   }
 
-  document.addEventListener("click", (e) => {
-    const btn = e.target.closest(".copy-btn");
-    if (!btn) return;
-    const direct = btn.dataset.copy;
-    const path = btn.dataset.copyPath;
-    const value = direct || (path ? window.location.origin + path : "");
-    if (value) copyText(value);
+  document.addEventListener("click", async (e) => {
+    const copyBtn = e.target.closest(".copy-btn");
+    if (copyBtn) {
+      const direct = copyBtn.dataset.copy;
+      const path = copyBtn.dataset.copyPath;
+      const value = direct || (path ? window.location.origin + path : "");
+      if (value) copyText(value);
+      return;
+    }
+
+    const delBtn = e.target.closest(".delete-own-btn");
+    if (delBtn) {
+      const fid = delBtn.dataset.fileId;
+      const fname = delBtn.dataset.fileName || "tệp này";
+      if (!fid || !window.confirm(`Xóa vĩnh viễn "${fname}" khỏi TeleDrive và Telegram?`)) return;
+      delBtn.disabled = true;
+      delBtn.textContent = "Đang xóa...";
+      try {
+        const res = await fetch(`/api/files/${fid}`, { method: "DELETE" });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.detail || "Không thể xóa tệp.");
+        const tr = delBtn.closest("tr");
+        if (tr) tr.remove();
+        const activeEl = document.getElementById("stat-active");
+        if (activeEl) {
+          const cur = parseInt(activeEl.textContent, 10);
+          if (!isNaN(cur) && cur > 0) activeEl.textContent = String(cur - 1);
+        }
+        showToast("Đã xóa tệp thành công!");
+      } catch (err) {
+        showToast(err.message);
+        delBtn.disabled = false;
+        delBtn.textContent = "Xóa";
+      }
+    }
   });
 
   // ==========================================
@@ -431,6 +459,7 @@
     const extRaw = item.name.includes(".") ? item.name.split(".").pop().toUpperCase() : "TỆP";
     const ext = extRaw.length > 0 && extRaw.length <= 4 ? extRaw : "TỆP";
     const tr = document.createElement("tr");
+    tr.dataset.fileRow = item.file_id;
     tr.innerHTML = `
       <th scope="row">
         <div class="filename">
@@ -444,6 +473,7 @@
         <div>
           <button type="button" class="copy-btn" data-copy="${escapeHtml(item.download_url)}">Sao chép</button>
           <a href="${escapeHtml(item.download_url)}" class="btn-dl">Tải về</a>
+          <button type="button" class="danger delete-own-btn" data-file-id="${escapeHtml(item.file_id)}" data-file-name="${escapeHtml(item.name)}">Xóa</button>
         </div>
       </td>`;
     tbody.prepend(tr);
