@@ -2,7 +2,7 @@
 {% set page = "vault" %}
 {% block title %}Kho cá nhân Admin{% endblock %}
 {% block head_extra %}
-  <script defer src="/static/js/web.js?v=8"></script>
+  <script defer src="/static/js/web.js?v=11"></script>
 {% endblock %}
 {% block content %}
   <section class="hero-banner hero-admin">
@@ -82,20 +82,64 @@
 
     <!-- Cột phải: Upload + Danh sách tệp chuyên nghiệp -->
     <div class="vault-main">
-      <!-- Khung upload dành riêng cho Admin -->
-      <section class="panel upload-panel" aria-label="Tải tệp vào Kho Admin" data-upload-space="admin">
-        <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Kéo thả hoặc chọn tệp tải lên Kho Admin">
-          <input type="file" id="file-input" multiple hidden>
-          <div class="dropzone-icon" aria-hidden="true">
-            <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
-              <polyline points="17 8 12 3 7 8"/>
-              <line x1="12" y1="3" x2="12" y2="15"/>
-            </svg>
+      <!-- Khung upload & đồng bộ Google Drive / Link dành riêng cho Admin -->
+      <section class="panel upload-panel" aria-label="Tải tệp vào Kho Admin" data-upload-space="admin" data-bg-allowed="1">
+        <div class="mode-tabs" role="tablist">
+          <button type="button" class="mode-tab is-active" data-tab-target="pane-local-upload">Tải tệp từ máy</button>
+          <button type="button" class="mode-tab" data-tab-target="pane-remote-transfer">Chuyển từ Google Drive / Link bất kỳ</button>
+          <button type="button" class="mode-tab" data-tab-target="pane-auto-sync">Thư mục tự động đồng bộ</button>
+        </div>
+
+        <div id="pane-local-upload" class="tab-pane">
+          <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Kéo thả hoặc chọn tệp tải lên Kho Admin">
+            <input type="file" id="file-input" multiple hidden>
+            <div class="dropzone-icon" aria-hidden="true">
+              <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                <polyline points="17 8 12 3 7 8"/>
+                <line x1="12" y1="3" x2="12" y2="15"/>
+              </svg>
+            </div>
+            <h2>Kéo thả tệp vào Kho cá nhân Admin (không giới hạn dung lượng)</h2>
+            <p class="hint">Tự phân loại định dạng · Tự động tạm dừng khi mất mạng và tải tiếp khi có mạng trở lại.</p>
+            <button type="button" id="pick-files-btn" class="primary">Chọn tệp để lưu</button>
           </div>
-          <h2>Kéo thả tệp vào Kho cá nhân Admin (không giới hạn dung lượng)</h2>
-          <p class="hint">Tự phân loại định dạng · Tự động tạm dừng khi mất mạng và tải tiếp khi có mạng trở lại.</p>
-          <button type="button" id="pick-files-btn" class="primary">Chọn tệp để lưu</button>
+        </div>
+
+        <div id="pane-remote-transfer" class="tab-pane" hidden>
+          <form id="remote-transfer-form" class="remote-form">
+            <label for="remote-url-input">Dán link thư mục Google Drive, link file Google Drive, hoặc đường dẫn tải bất kỳ:</label>
+            <div class="remote-url-row">
+              <input id="remote-url-input" type="url" placeholder="https://drive.google.com/drive/folders/... hoặc https://..." required>
+              <button type="button" id="btn-remote-inspect" class="btn-outline">Dò tệp</button>
+              <button type="submit" id="btn-remote-start" class="primary">Đồng bộ sang Telegram</button>
+            </div>
+            <div class="remote-sync-opts">
+              <label class="chk-inline">
+                <input type="checkbox" id="remote-auto-sync-chk">
+                Tự động kiểm tra &amp; đồng bộ khi thư mục Google Drive có tệp mới
+              </label>
+              <select id="remote-interval-select" aria-label="Chu kỳ kiểm tra" style="width:auto;min-width:160px;">
+                <option value="15">Mỗi 15 phút</option>
+                <option value="30" selected>Mỗi 30 phút</option>
+                <option value="60">Mỗi 1 giờ</option>
+                <option value="360">Mỗi 6 giờ</option>
+                <option value="1440">Mỗi 24 giờ</option>
+              </select>
+              <span class="badge-inline-ok">Quyền Admin: Tắt trình duyệt vẫn tự chạy ngầm trên server</span>
+            </div>
+          </form>
+          <div id="remote-inspect-preview" class="remote-preview" hidden></div>
+        </div>
+
+        <div id="pane-auto-sync" class="tab-pane" hidden>
+          <div class="sync-pane-head">
+            <p class="hint">Các thư mục Google Drive đang được theo dõi tự động. Khi có tệp mới thêm vào Drive, server tự tải và đẩy thẳng lên Telegram của bạn.</p>
+            <button type="button" id="btn-refresh-syncs" class="btn-outline">Làm mới</button>
+          </div>
+          <div id="sync-watches-list">
+            <p class="empty">Chưa có thư mục Drive nào bật tự động đồng bộ.</p>
+          </div>
         </div>
 
         <div class="upload-options-grid">
@@ -135,6 +179,7 @@
           </div>
         </div>
 
+        <div id="remote-jobs-list" class="upload-queue" hidden></div>
         <div id="upload-queue" class="upload-queue" hidden></div>
         <div id="upload-results" class="upload-results" hidden></div>
       </section>

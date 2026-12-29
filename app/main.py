@@ -26,6 +26,7 @@ from starlette.responses import Response
 from admin.bootstrap import bootstrap_admin
 from admin.routes import router as admin_router
 from api.routes import router as file_router
+from app.remote_sync import remote_manager
 from app.state import cleanup_expired_files
 from app.tg_storage import tg_drive
 from cache.redis import redis_client
@@ -62,6 +63,7 @@ async def lifespan(app: FastAPI):
         stack.push_async_callback(Database.close)
         await Database.connect()
         stack.push_async_callback(tg_drive.close_all)
+        stack.push_async_callback(remote_manager.shutdown)
 
         if ADMIN_ENABLED:
             await bootstrap_admin()
@@ -89,12 +91,16 @@ async def lifespan(app: FastAPI):
             )
 
         cleanup = asyncio.create_task(cleanup_expired_files())
+        auto_sync = asyncio.create_task(remote_manager.auto_sync_loop(BASE_URL))
         try:
             yield
         finally:
             cleanup.cancel()
+            auto_sync.cancel()
             with suppress(asyncio.CancelledError):
                 await cleanup
+            with suppress(asyncio.CancelledError):
+                await auto_sync
 
 
 app = FastAPI(title=SITE_NAME, lifespan=lifespan)

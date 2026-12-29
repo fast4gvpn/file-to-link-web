@@ -1172,4 +1172,313 @@
   dropzone.addEventListener("drop", (e) => {
     handleFiles(e.dataTransfer && e.dataTransfer.files);
   });
+
+  // ==========================================
+  // REMOTE URL / GOOGLE DRIVE TRANSFER & AUTO-SYNC UI
+  // ==========================================
+  const modeTabs = document.querySelectorAll(".mode-tab");
+  const remoteForm = document.getElementById("remote-transfer-form");
+  const remoteUrlInput = document.getElementById("remote-url-input");
+  const remoteInspectBtn = document.getElementById("btn-remote-inspect");
+  const remoteStartBtn = document.getElementById("btn-remote-start");
+  const remotePreviewEl = document.getElementById("remote-inspect-preview");
+  const remoteJobsEl = document.getElementById("remote-jobs-list");
+  const syncWatchesEl = document.getElementById("sync-watches-list");
+  const refreshSyncsBtn = document.getElementById("btn-refresh-syncs");
+
+  modeTabs.forEach((tab) => {
+    tab.addEventListener("click", () => {
+      const targetId = tab.dataset.tabTarget;
+      modeTabs.forEach((t) => t.classList.toggle("is-active", t === tab));
+      document.querySelectorAll(".tab-pane").forEach((pane) => {
+        pane.hidden = pane.id !== targetId;
+      });
+      if (targetId === "pane-auto-sync") loadSyncWatches();
+    });
+  });
+
+  async function loadSyncWatches() {
+    if (!syncWatchesEl) return;
+    try {
+      const res = await fetch(`/api/remote/syncs?space=${encodeURIComponent(uploadSpace)}`);
+      const data = await res.json().catch(() => ({}));
+      const watches = data.watches || [];
+      if (!watches.length) {
+        syncWatchesEl.innerHTML = `<p class="empty">Chưa có thư mục Google Drive nào bật tự động đồng bộ.</p>`;
+        return;
+      }
+      syncWatchesEl.innerHTML = watches
+        .map((w) => `
+          <div class="sync-watch-card" data-watch-id="${w.id}">
+            <div class="sync-watch-meta">
+              <strong>Thư mục lưu: ${escapeHtml(w.target_folder)} · ${w.enabled ? '<span class="active">Đang bật</span>' : '<span class="expired">Đang tạm dừng</span>'}</strong>
+              <span>Nguồn Drive: <a href="${escapeHtml(w.source_url)}" target="_blank" rel="noopener">${escapeHtml(w.drive_folder_id)}</a> · Mỗi ${w.interval_minutes} phút</span>
+              <span>Đã đồng bộ: <strong>${w.last_synced_count} tệp</strong> · Kiểm tra gần nhất: ${escapeHtml(w.last_checked_human)}${w.last_error ? ` · <span class="danger">Lỗi: ${escapeHtml(w.last_error)}</span>` : ""}</span>
+            </div>
+            <div class="sync-watch-ops">
+              <button type="button" class="primary watch-run-btn" data-watch-id="${w.id}">Đồng bộ ngay</button>
+              <button type="button" class="btn-outline watch-toggle-btn" data-watch-id="${w.id}">${w.enabled ? "Tạm dừng" : "Bật lại"}</button>
+              <button type="button" class="danger watch-del-btn" data-watch-id="${w.id}">Xóa</button>
+            </div>
+          </div>`)
+        .join("");
+    } catch (_) {}
+  }
+
+  if (refreshSyncsBtn) {
+    refreshSyncsBtn.addEventListener("click", loadSyncWatches);
+  }
+  if (syncWatchesEl) {
+    syncWatchesEl.addEventListener("click", async (e) => {
+      const runBtn = e.target.closest(".watch-run-btn");
+      if (runBtn) {
+        const wid = runBtn.dataset.watchId;
+        runBtn.disabled = true;
+        try {
+          const res = await fetch(`/api/remote/syncs/${wid}/run`, { method: "POST" });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(data.detail || "Không thể kích hoạt đồng bộ.");
+          showToast("Đã kích hoạt đồng bộ thư mục Drive chạy ngầm!");
+          pollRemoteJobs();
+        } catch (err) {
+          showToast(err.message);
+        } finally {
+          runBtn.disabled = false;
+        }
+        return;
+      }
+      const toggleBtn = e.target.closest(".watch-toggle-btn");
+      if (toggleBtn) {
+        const wid = toggleBtn.dataset.watchId;
+        await fetch(`/api/remote/syncs/${wid}/toggle`, { method: "POST" }).catch(() => {});
+        loadSyncWatches();
+        return;
+      }
+      const delBtn = e.target.closest(".watch-del-btn");
+      if (delBtn) {
+        const wid = delBtn.dataset.watchId;
+        if (!window.confirm("Xóa lịch tự động đồng bộ thư mục Drive này? (Các tệp đã lưu không bị xóa)")) return;
+        await fetch(`/api/remote/syncs/${wid}`, { method: "DELETE" }).catch(() => {});
+        showToast("Đã xóa lịch tự động đồng bộ.");
+        loadSyncWatches();
+      }
+    });
+  }
+
+  if (remoteInspectBtn && remoteUrlInput && remotePreviewEl) {
+    remoteInspectBtn.addEventListener("click", async () => {
+      const url = remoteUrlInput.value.trim();
+      if (!url) {
+        showToast("Vui lòng dán đường dẫn cần dò trước.");
+        return;
+      }
+      remoteInspectBtn.disabled = true;
+      remoteInspectBtn.textContent = "Đang dò...";
+      remotePreviewEl.hidden = false;
+      remotePreviewEl.innerHTML = `<span class="hint">Đang kết nối phân tích đường dẫn...</span>`;
+      try {
+        const res = await fetch("/api/remote/inspect", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.detail || "Không thể phân tích đường dẫn.");
+        const kindLabel =
+          data.kind === "gdrive_folder"
+            ? "Thư mục Google Drive"
+            : data.kind === "gdrive_file"
+            ? "Tệp Google Drive"
+            : "Liên kết tải trực tiếp";
+        const listHtml = (data.files || [])
+          .map((f) => `<li><bdi>${escapeHtml(f.name)}</bdi><strong>${escapeHtml(f.size_human || "")}</strong></li>`)
+          .join("");
+        remotePreviewEl.innerHTML = `
+          <div><strong>${kindLabel}:</strong> ${escapeHtml(data.title || "")} (${data.total_files} tệp tìm thấy)</div>
+          ${listHtml ? `<ul>${listHtml}</ul>` : `<p class="hint" style="margin-top:6px;">Không tìm thấy tệp công khai nào trong thư mục này.</p>`}`;
+      } catch (err) {
+        remotePreviewEl.innerHTML = `<span class="danger">${escapeHtml(err.message)}</span>`;
+      } finally {
+        remoteInspectBtn.disabled = false;
+        remoteInspectBtn.textContent = "Dò tệp";
+      }
+    });
+  }
+
+  let remotePollTimer = null;
+  let lastHeartbeatTs = 0;
+  const savedLocalJobFiles = new Set();
+
+  function renderRemoteJobs(jobs) {
+    if (!remoteJobsEl) return;
+    if (!jobs || !jobs.length) {
+      remoteJobsEl.hidden = true;
+      return;
+    }
+    remoteJobsEl.hidden = false;
+    remoteJobsEl.innerHTML = jobs
+      .map((j) => {
+        const active = ["queued", "scanning", "transferring"].includes(j.status);
+        const modeTag = j.background_allowed
+          ? `<span class="badge-inline-ok">Chạy ngầm — tắt web vẫn tải</span>`
+          : `<span class="badge-inline-warn">Giữ mở trang để tiếp tục</span>`;
+        const statusLabel =
+          j.status === "completed"
+            ? '<span class="active">Hoàn tất 100%</span>'
+            : j.status === "failed"
+            ? '<span class="danger">Thất bại</span>'
+            : j.status === "cancelled"
+            ? '<span class="expired">Đã hủy</span>'
+            : `${j.progress_pct}%${j.speed_human ? ` · ${escapeHtml(j.speed_human)}` : ""}`;
+        const resultsHtml = (j.results || []).length
+          ? `<div class="remote-job-results">${j.results
+              .slice(-8)
+              .map(
+                (r) => `
+                  <div class="remote-res-row">
+                    <span><strong>${escapeHtml(r.name)}</strong> (${escapeHtml(r.size_human)})</span>
+                    <span style="display:flex;gap:6px;">
+                      <button type="button" class="primary copy-btn" style="min-height:28px;padding:0 10px;font-size:.76rem;" data-copy="${escapeHtml(r.download_url)}">Copy link</button>
+                      <a href="${escapeHtml(r.share_url)}" class="btn-outline" style="min-height:28px;padding:0 10px;font-size:.76rem;">Mở xem</a>
+                    </span>
+                  </div>`
+              )
+              .join("")}</div>`
+          : "";
+        return `
+          <div class="queue-item" data-remote-job="${escapeHtml(j.job_id)}">
+            <div class="queue-head">
+              <span>${escapeHtml(j.current_file || j.source_url)} (${j.completed_files}/${j.total_files || "?"} tệp)</span>
+              <div class="queue-controls">
+                ${active ? modeTag : ""}
+                <span>${statusLabel}</span>
+                ${active ? `<button type="button" class="danger cancel-remote-btn" data-job-id="${escapeHtml(j.job_id)}">Hủy</button>` : ""}
+              </div>
+            </div>
+            <div class="progress-track"><div class="progress-bar" style="width:${j.progress_pct}%"></div></div>
+            <div class="hint" style="margin-top:6px;">${escapeHtml(j.message || "")}${j.total_bytes > 0 ? ` · ${escapeHtml(j.downloaded_human)} / ${escapeHtml(j.total_human)}` : ""}</div>
+            ${j.error ? `<div class="queue-error">${escapeHtml(j.error)}</div>` : ""}
+            ${resultsHtml}
+          </div>`;
+      })
+      .join("");
+
+    // Save completed guest remote uploads into local browser history
+    if (uploadSpace === "user" && localHistorySection) {
+      let updatedHist = false;
+      const hist = loadLocalHistory();
+      jobs.forEach((j) => {
+        (j.results || []).forEach((r) => {
+          if (!savedLocalJobFiles.has(r.file_id) && !hist.some((x) => x.file_id === r.file_id)) {
+            savedLocalJobFiles.add(r.file_id);
+            hist.unshift({
+              file_id: r.file_id,
+              name: r.name,
+              ext: (r.name.includes(".") ? r.name.split(".").pop().toUpperCase() : "TỆP").slice(0, 4),
+              size_human: r.size_human,
+              category: r.category,
+              category_label: r.category,
+              download_url: r.download_url,
+              share_url: r.share_url,
+            });
+            updatedHist = true;
+          }
+        });
+      });
+      if (updatedHist) {
+        saveLocalHistory(hist);
+        renderLocalHistory();
+      }
+    }
+  }
+
+  async function pollRemoteJobs() {
+    if (!remoteJobsEl) return;
+    try {
+      const res = await fetch(`/api/remote/jobs?space=${encodeURIComponent(uploadSpace)}`);
+      if (!res.ok) return;
+      const data = await res.json();
+      const jobs = data.jobs || [];
+      renderRemoteJobs(jobs);
+
+      const activeJobs = jobs.filter((j) => ["queued", "scanning", "transferring"].includes(j.status));
+      const now = Date.now();
+      if (activeJobs.length > 0 && now - lastHeartbeatTs >= 4500) {
+        lastHeartbeatTs = now;
+        activeJobs
+          .filter((j) => !j.background_allowed)
+          .forEach((j) => {
+            fetch(`/api/remote/jobs/${j.job_id}/heartbeat`, { method: "POST" }).catch(() => {});
+          });
+      }
+
+      clearTimeout(remotePollTimer);
+      if (activeJobs.length > 0) {
+        remotePollTimer = setTimeout(pollRemoteJobs, 1500);
+      }
+    } catch (_) {}
+  }
+
+  if (remoteJobsEl) {
+    remoteJobsEl.addEventListener("click", async (e) => {
+      const cancelBtn = e.target.closest(".cancel-remote-btn");
+      if (!cancelBtn) return;
+      const jid = cancelBtn.dataset.jobId;
+      cancelBtn.disabled = true;
+      await fetch(`/api/remote/jobs/${jid}/cancel`, { method: "POST" }).catch(() => {});
+      showToast("Đã gửi yêu cầu hủy tiến trình.");
+      pollRemoteJobs();
+    });
+    // Auto-resume displaying any running background jobs when returning to page!
+    pollRemoteJobs();
+  }
+
+  if (remoteForm && remoteUrlInput) {
+    remoteForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const url = remoteUrlInput.value.trim();
+      if (!url) return;
+
+      const folderSelect = document.getElementById("upload-folder-select");
+      const visSelect = document.getElementById("upload-visibility-select");
+      const noteInput = document.getElementById("upload-note-input");
+      const autoSyncChk = document.getElementById("remote-auto-sync-chk");
+      const intervalSel = document.getElementById("remote-interval-select");
+
+      remoteStartBtn.disabled = true;
+      remoteStartBtn.textContent = "Đang khởi chạy...";
+      try {
+        const res = await fetch("/api/remote/start", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            url,
+            space: uploadSpace,
+            folder: folderSelect ? folderSelect.value : "Mặc định",
+            is_public: visSelect ? visSelect.value !== "false" : true,
+            note: noteInput ? noteInput.value.trim() : "",
+            ttl: selectedTtl,
+            auto_sync: autoSyncChk ? autoSyncChk.checked : false,
+            interval_minutes: intervalSel ? parseInt(intervalSel.value, 10) : 30,
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.detail || "Không thể bắt đầu đồng bộ.");
+        remoteUrlInput.value = "";
+        if (remotePreviewEl) remotePreviewEl.hidden = true;
+        showToast(
+          data.watch
+            ? "Đã bắt đầu đồng bộ & bật tự động theo dõi thư mục Drive!"
+            : "Đã bắt đầu chuyển tệp từ đường dẫn sang Telegram!"
+        );
+        pollRemoteJobs();
+        if (data.watch) loadSyncWatches();
+      } catch (err) {
+        showToast(err.message);
+      } finally {
+        remoteStartBtn.disabled = false;
+        remoteStartBtn.textContent = uploadSpace === "admin" ? "Đồng bộ sang Telegram" : "Chuyển sang Telegram";
+      }
+    });
+  }
 })();

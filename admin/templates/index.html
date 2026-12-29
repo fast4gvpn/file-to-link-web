@@ -2,7 +2,7 @@
 {% set page = "home" %}
 {% block title %}Tải tệp & Chia sẻ tốc độ cao{% endblock %}
 {% block head_extra %}
-  <script defer src="/static/js/web.js?v=10"></script>
+  <script defer src="/static/js/web.js?v=11"></script>
 {% endblock %}
 {% block content %}
   <section class="hero-banner">
@@ -47,26 +47,78 @@
   {% endif %}
 
   {% if can_upload %}
-    <section class="panel upload-panel" aria-label="Tải tệp lên" data-upload-space="user">
-      <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Kéo thả hoặc chọn tệp để tải lên">
-        <input type="file" id="file-input" multiple hidden>
-        <div class="dropzone-icon" aria-hidden="true">
-          <svg width="42" height="42" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
-            <polyline points="17 8 12 3 7 8"/>
-            <line x1="12" y1="3" x2="12" y2="15"/>
-          </svg>
-        </div>
-        <h2>Kéo thả tệp vào đây hoặc bấm để chọn tệp</h2>
-        <p class="hint">
-          {% if tg_account %}
-            Tệp được lưu thẳng vào <strong>tài khoản Telegram của bạn</strong> — Không giới hạn dung lượng, tự động nối lại khi mất mạng.
-          {% else %}
-            Hỗ trợ mọi định dạng (Video, Ảnh, Âm thanh, PDF, ZIP, APK, ISO...) — <strong>Không cần đăng nhập</strong> vẫn tải lên và gửi link ngay.
-          {% endif %}
-        </p>
-        <button type="button" id="pick-files-btn" class="primary btn-lg">Chọn tệp từ thiết bị</button>
+    <section class="panel upload-panel" aria-label="Tải tệp lên" data-upload-space="user" data-bg-allowed="{{ '1' if (tg_account or is_admin) else '0' }}">
+      <div class="mode-tabs" role="tablist">
+        <button type="button" class="mode-tab is-active" data-tab-target="pane-local-upload">Tải tệp từ thiết bị</button>
+        <button type="button" class="mode-tab" data-tab-target="pane-remote-transfer">Chuyển từ Google Drive / Link bất kỳ</button>
+        {% if tg_account %}
+          <button type="button" class="mode-tab" data-tab-target="pane-auto-sync">Thư mục tự động đồng bộ</button>
+        {% endif %}
       </div>
+
+      <div id="pane-local-upload" class="tab-pane">
+        <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Kéo thả hoặc chọn tệp để tải lên">
+          <input type="file" id="file-input" multiple hidden>
+          <div class="dropzone-icon" aria-hidden="true">
+            <svg width="42" height="42" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+              <polyline points="17 8 12 3 7 8"/>
+              <line x1="12" y1="3" x2="12" y2="15"/>
+            </svg>
+          </div>
+          <h2>Kéo thả tệp vào đây hoặc bấm để chọn tệp</h2>
+          <p class="hint">
+            {% if tg_account %}
+              Tệp được lưu thẳng vào <strong>tài khoản Telegram của bạn</strong> — Không giới hạn dung lượng, tự động nối lại khi mất mạng.
+            {% else %}
+              Hỗ trợ mọi định dạng (Video, Ảnh, Âm thanh, PDF, ZIP, APK, ISO...) — <strong>Không cần đăng nhập</strong> vẫn tải lên và gửi link ngay.
+            {% endif %}
+          </p>
+          <button type="button" id="pick-files-btn" class="primary btn-lg">Chọn tệp từ thiết bị</button>
+        </div>
+      </div>
+
+      <div id="pane-remote-transfer" class="tab-pane" hidden>
+        <form id="remote-transfer-form" class="remote-form">
+          <label for="remote-url-input">Dán link thư mục Google Drive, link file Drive, hoặc bất kỳ link tải trực tiếp nào:</label>
+          <div class="remote-url-row">
+            <input id="remote-url-input" type="url" placeholder="https://drive.google.com/drive/folders/... hoặc https://..." required>
+            <button type="button" id="btn-remote-inspect" class="btn-outline">Dò tệp</button>
+            <button type="submit" id="btn-remote-start" class="primary">Chuyển sang Telegram</button>
+          </div>
+          <div class="remote-sync-opts">
+            {% if tg_account or is_admin %}
+              <label class="chk-inline">
+                <input type="checkbox" id="remote-auto-sync-chk">
+                Tự động đồng bộ khi thư mục Drive có tệp mới
+              </label>
+              <select id="remote-interval-select" aria-label="Chu kỳ kiểm tra" style="width:auto;min-width:150px;">
+                <option value="15">Mỗi 15 phút</option>
+                <option value="30" selected>Mỗi 30 phút</option>
+                <option value="60">Mỗi 1 giờ</option>
+                <option value="360">Mỗi 6 giờ</option>
+                <option value="1440">Mỗi 24 giờ</option>
+              </select>
+              <span class="badge-inline-ok">Đã đăng nhập: tắt web vẫn chạy ngầm đến khi xong</span>
+            {% else %}
+              <span class="badge-inline-warn">Khách chưa đăng nhập: vui lòng giữ mở trang đến khi xong (để chống spam).{% if allow_user_tg_login %} <a href="/login">Đăng nhập Telegram</a> để chạy ngầm khi tắt web &amp; bật tự động đồng bộ.{% endif %}</span>
+            {% endif %}
+          </div>
+        </form>
+        <div id="remote-inspect-preview" class="remote-preview" hidden></div>
+      </div>
+
+      {% if tg_account %}
+      <div id="pane-auto-sync" class="tab-pane" hidden>
+        <div class="sync-pane-head">
+          <p class="hint">Danh sách thư mục Google Drive tự động đồng bộ vào tài khoản Telegram của bạn.</p>
+          <button type="button" id="btn-refresh-syncs" class="btn-outline">Làm mới</button>
+        </div>
+        <div id="sync-watches-list">
+          <p class="empty">Chưa có thư mục Drive nào bật tự động đồng bộ.</p>
+        </div>
+      </div>
+      {% endif %}
 
       <div class="ttl-bar">
         <span class="ttl-label">Thời gian hết hạn link:</span>
@@ -83,6 +135,7 @@
         </div>
       </div>
 
+      <div id="remote-jobs-list" class="upload-queue" hidden></div>
       <div id="upload-queue" class="upload-queue" hidden></div>
       <div id="upload-results" class="upload-results" hidden></div>
     </section>

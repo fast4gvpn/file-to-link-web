@@ -23,8 +23,8 @@ from typing import Any, Optional
 
 from config import AWS_ENDPOINT_URL, AWS_S3_BUCKET_NAME, DATABASE_URL, DB_BACKEND, STORAGE_BACKEND
 
-DATETIME_COLUMNS = {"expires_at", "created_at", "started_at"}
-BOOL_COLUMNS = {"expired", "delete_pending", "is_active", "pinned", "is_public"}
+DATETIME_COLUMNS = {"expires_at", "created_at", "started_at", "last_checked_at"}
+BOOL_COLUMNS = {"expired", "delete_pending", "is_active", "pinned", "is_public", "enabled"}
 
 CATEGORY_MAP = {
     "video": {"mp4", "mkv", "mov", "avi", "webm", "m4v", "flv", "wmv", "ts", "ogv", "3gp"},
@@ -140,6 +140,26 @@ CREATE TABLE IF NOT EXISTS settings (
 );
 """
 
+CREATE_SYNC_WATCHES_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS sync_watches (
+    id SERIAL PRIMARY KEY,
+    space TEXT NOT NULL DEFAULT 'admin',
+    owner_account_id INTEGER NULL,
+    source_url TEXT NOT NULL,
+    drive_folder_id TEXT NOT NULL,
+    source_title TEXT NOT NULL DEFAULT '',
+    target_folder TEXT NOT NULL DEFAULT 'Mặc định',
+    interval_minutes INTEGER NOT NULL DEFAULT 30,
+    is_public BOOLEAN NOT NULL DEFAULT TRUE,
+    enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    synced_keys TEXT NOT NULL DEFAULT '[]',
+    last_synced_count INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    last_checked_at TIMESTAMPTZ NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+"""
+
 INSERT_DEFAULT_SETTINGS_SQL = """
 INSERT INTO settings (key, value) VALUES
   ('default_max_downloads', '0'),
@@ -218,6 +238,24 @@ CREATE TABLE IF NOT EXISTS folders (
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sync_watches (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    space TEXT NOT NULL DEFAULT 'admin',
+    owner_account_id INTEGER NULL,
+    source_url TEXT NOT NULL,
+    drive_folder_id TEXT NOT NULL,
+    source_title TEXT NOT NULL DEFAULT '',
+    target_folder TEXT NOT NULL DEFAULT 'Mặc định',
+    interval_minutes INTEGER NOT NULL DEFAULT 30,
+    is_public INTEGER NOT NULL DEFAULT 1,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    synced_keys TEXT NOT NULL DEFAULT '[]',
+    last_synced_count INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    last_checked_at TEXT NULL,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now'))
 );
 
 CREATE INDEX IF NOT EXISTS idx_files_expires ON files (expires_at);
@@ -531,6 +569,7 @@ class Database:
             await conn.execute(CREATE_TG_ACCOUNTS_TABLE_SQL)
             await conn.execute(CREATE_FOLDERS_TABLE_SQL)
             await conn.execute(CREATE_SETTINGS_TABLE_SQL)
+            await conn.execute(CREATE_SYNC_WATCHES_TABLE_SQL)
             await conn.execute(INSERT_DEFAULT_SETTINGS_SQL)
             await migrate_storage(conn)
 

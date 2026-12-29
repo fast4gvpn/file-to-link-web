@@ -33,6 +33,7 @@ from starlette.background import BackgroundTask
 
 from admin.settings_store import get_site_config
 from app.client_ip import client_ip
+from app.remote_sync import detect_url_kind, remote_manager
 from app.state import TEMP_PREFIX, UPLOAD_DIR, purge, s3
 from app.tg_storage import CLIENT_CHUNK_SIZE, TelegramAuthError, tg_drive
 from cache.redis import limited, redis_client
@@ -1024,6 +1025,249 @@ async def cancel_chunked_upload(upload_id: str):
     session = _UPLOAD_SESSIONS.pop(upload_id, None)
     if session:
         await _abort_session(session)
+    return {"ok": True}
+
+
+# ============================================================
+# Remote URL / Google Drive Transfer & Auto-Sync APIs
+# ============================================================
+
+
+@router.post("/api/remote/inspect")
+async def remote_inspect_url(request: Request, payload: dict[str, Any] = Body(...)):
+    url = str(payload.get("url") or "").strip()
+    if not url:
+        raise HTTPException(400, "Vui lòng dán đường dẫn Google Drive hoặc link tệp trực tiếp.")
+    try:
+        info = await remote_manager.inspect_url(url)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(400, f"Không thể dò đường dẫn: {exc}") from exc
+    return info
+
+
+@router.post("/api/remote/start")
+async def remote_start_transfer(request: Request, payload: dict[str, Any] = Body(...)):
+    site_cfg = await get_site_config()
+    is_admin = bool(request.session.get("admin_id"))
+    user_tg = await _get_logged_in_tg_account(request) if site_cfg["allow_user_tg_login"] else None
+
+    url = str(payload.get("url") or "").strip()
+    if not url:
+        raise HTTPException(400, "Vui lòng nhập đường dẫn nguồn.")
+
+    req_space = str(payload.get("space") or "user").strip().lower()
+    if req_space == "admin":
+        if not is_admin:
+            raise HTTPException(403, "Chỉ quản trị viên mới được đồng bộ vào Kho cá nhân Admin.")
+        space = "admin"
+        tg_account = await tg_drive.get_admin_account_row()
+        owner_account_id = int(tg_account["id"]) if tg_account else None
+        background_allowed = True
+    else:
+        if not site_cfg["allow_user_upload"] and not is_admin:
+            raise HTTPException(403, "Quản trị viên đã tạm tắt tính năng tải lên công khai.")
+        space = "user"
+        if user_tg:
+            tg_account = user_tg
+            owner_account_id = int(user_tg["id"])
+            background_allowed = True  # Logged-in Telegram user can close browser!
+        else:
+            tg_account = await tg_drive.get_admin_account_row()
+            owner_account_id = None
+            background_allowed = is_admin  # Guest MUST keep page open (heartbeat anti-spam)!
+
+    folder = str(payload.get("folder") or "Mặc định").strip()[:60] or "Mặc định"
+    note = str(payload.get("note") or "").strip()[:240]
+    is_public = True if payload.get("is_public") is None else bool(payload.get("is_public"))
+    auto_sync = bool(payload.get("auto_sync"))
+    try:
+        ttl = int(payload.get("ttl") or 0)
+        interval_minutes = max(5, min(1440, int(payload.get("interval_minutes") or 30)))
+    except (TypeError, ValueError):
+        raise HTTPException(400, "Tham số thời gian không hợp lệ.")
+
+    try:
+        kind, drive_id = detect_url_kind(url)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    watch_id = None
+    watch_created = None
+    if auto_sync:
+        if not background_allowed:
+            raise HTTPException(
+                401,
+                "Cần đăng nhập tài khoản Telegram (hoặc Admin) để bật tự động đồng bộ thư mục Drive định kỳ.",
+            )
+        if kind != "gdrive_folder" or not drive_id:
+            raise HTTPException(400, "Tính năng tự động đồng bộ chỉ áp dụng cho đường dẫn thư mục Google Drive.")
+
+        existing_w = await Database.pool.fetchrow(
+            "SELECT id FROM sync_watches WHERE space=$1 AND drive_folder_id=$2 AND COALESCE(owner_account_id, -1)=COALESCE($3, -1)",
+            space,
+            drive_id,
+            owner_account_id,
+        )
+        if existing_w:
+            watch_id = int(existing_w["id"])
+            await Database.pool.execute(
+                "UPDATE sync_watches SET target_folder=$1, interval_minutes=$2, is_public=$3, enabled=TRUE WHERE id=$4",
+                folder,
+                interval_minutes,
+                is_public,
+                watch_id,
+            )
+        else:
+            row = await Database.pool.fetchrow(
+                """
+                INSERT INTO sync_watches
+                  (space, owner_account_id, source_url, drive_folder_id, source_title, target_folder,
+                   interval_minutes, is_public, enabled, synced_keys, last_synced_count, last_error, created_at)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, TRUE, '[]', 0, '', $9)
+                RETURNING id
+                """,
+                space,
+                owner_account_id,
+                url,
+                drive_id,
+                folder,
+                folder,
+                interval_minutes,
+                is_public,
+                datetime.now(timezone.utc),
+            )
+            watch_id = int(row["id"])
+        watch_created = {"id": watch_id, "interval_minutes": interval_minutes}
+
+    try:
+        job = await remote_manager.start_job(
+            source_url=url,
+            space=space,
+            folder=folder,
+            ttl=ttl,
+            is_public=is_public,
+            note=note,
+            base_url=get_public_base(request),
+            client_ip=client_ip(request),
+            is_admin=is_admin,
+            tg_account=tg_account,
+            owner_account_id=owner_account_id,
+            background_allowed=background_allowed,
+            watch_id=watch_id,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(429, str(exc)) from exc
+
+    return JSONResponse({"ok": True, "job": job, "watch": watch_created}, status_code=202)
+
+
+@router.get("/api/remote/jobs")
+async def remote_list_jobs(request: Request, space: str = Query("user")):
+    is_admin = bool(request.session.get("admin_id"))
+    user_tg = await _get_logged_in_tg_account(request)
+    owner_id = int(user_tg["id"]) if user_tg else None
+    jobs = remote_manager.list_jobs(
+        is_admin=is_admin,
+        space="admin" if (space == "admin" and is_admin) else "user",
+        owner_account_id=owner_id,
+        client_ip=client_ip(request),
+    )
+    return {"jobs": jobs}
+
+
+@router.post("/api/remote/jobs/{job_id}/heartbeat")
+async def remote_job_heartbeat(job_id: str):
+    job = remote_manager.heartbeat(job_id)
+    if not job:
+        raise HTTPException(404, "Không tìm thấy tiến trình.")
+    return {"ok": True, "job": job}
+
+
+@router.post("/api/remote/jobs/{job_id}/cancel")
+async def remote_job_cancel(job_id: str):
+    ok = remote_manager.cancel_job(job_id)
+    if not ok:
+        raise HTTPException(404, "Không tìm thấy tiến trình.")
+    return {"ok": True}
+
+
+@router.get("/api/remote/syncs")
+async def remote_list_sync_watches(request: Request, space: str = Query("admin")):
+    is_admin = bool(request.session.get("admin_id"))
+    user_tg = await _get_logged_in_tg_account(request)
+    if space == "admin":
+        if not is_admin:
+            raise HTTPException(403, "Không có quyền.")
+        rows = await Database.pool.fetch(
+            "SELECT * FROM sync_watches WHERE space='admin' ORDER BY id DESC"
+        )
+    else:
+        if not user_tg and not is_admin:
+            return {"watches": []}
+        rows = await Database.pool.fetch(
+            "SELECT * FROM sync_watches WHERE space='user' AND owner_account_id=$1 ORDER BY id DESC",
+            int(user_tg["id"]),
+        )
+    watches = []
+    for r in rows:
+        w = dict(r)
+        lc = w.get("last_checked_at")
+        watches.append(
+            {
+                "id": w["id"],
+                "source_url": w["source_url"],
+                "drive_folder_id": w["drive_folder_id"],
+                "target_folder": w["target_folder"],
+                "interval_minutes": w["interval_minutes"],
+                "is_public": bool(w.get("is_public", True)),
+                "enabled": bool(w.get("enabled", True)),
+                "last_synced_count": int(w.get("last_synced_count") or 0),
+                "last_error": w.get("last_error") or "",
+                "last_checked_human": lc.strftime("%d/%m/%Y %H:%M UTC") if isinstance(lc, datetime) else "Chưa chạy",
+            }
+        )
+    return {"watches": watches}
+
+
+@router.post("/api/remote/syncs/{watch_id}/toggle")
+async def remote_toggle_sync_watch(watch_id: int, request: Request):
+    is_admin = bool(request.session.get("admin_id"))
+    user_tg = await _get_logged_in_tg_account(request)
+    row = await Database.pool.fetchrow("SELECT * FROM sync_watches WHERE id=$1", watch_id)
+    if not row:
+        raise HTTPException(404, "Không tìm thấy lịch đồng bộ.")
+    if not is_admin and (row["space"] == "admin" or not user_tg or row.get("owner_account_id") != int(user_tg["id"])):
+        raise HTTPException(403, "Không có quyền.")
+    next_state = not bool(row.get("enabled", True))
+    await Database.pool.execute("UPDATE sync_watches SET enabled=$1 WHERE id=$2", next_state, watch_id)
+    return {"ok": True, "enabled": next_state}
+
+
+@router.post("/api/remote/syncs/{watch_id}/run")
+async def remote_run_sync_watch_now(watch_id: int, request: Request):
+    is_admin = bool(request.session.get("admin_id"))
+    user_tg = await _get_logged_in_tg_account(request)
+    row = await Database.pool.fetchrow("SELECT * FROM sync_watches WHERE id=$1", watch_id)
+    if not row:
+        raise HTTPException(404, "Không tìm thấy lịch đồng bộ.")
+    if not is_admin and (row["space"] == "admin" or not user_tg or row.get("owner_account_id") != int(user_tg["id"])):
+        raise HTTPException(403, "Không có quyền.")
+    job = await remote_manager.trigger_watch_now(watch_id, get_public_base(request))
+    return {"ok": True, "job": job}
+
+
+@router.delete("/api/remote/syncs/{watch_id}")
+async def remote_delete_sync_watch(watch_id: int, request: Request):
+    is_admin = bool(request.session.get("admin_id"))
+    user_tg = await _get_logged_in_tg_account(request)
+    row = await Database.pool.fetchrow("SELECT * FROM sync_watches WHERE id=$1", watch_id)
+    if not row:
+        raise HTTPException(404, "Không tìm thấy lịch đồng bộ.")
+    if not is_admin and (row["space"] == "admin" or not user_tg or row.get("owner_account_id") != int(user_tg["id"])):
+        raise HTTPException(403, "Không có quyền.")
+    await Database.pool.execute("DELETE FROM sync_watches WHERE id=$1", watch_id)
     return {"ok": True}
 
 
