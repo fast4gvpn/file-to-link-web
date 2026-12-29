@@ -10,15 +10,21 @@
 # distributed under the License is distributed on an "AS IS" BASIS,
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 
+from __future__ import annotations
+
+import asyncio
 import hashlib
+import re
+import sqlite3
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any, Optional
 
-import asyncpg
-from config import DATABASE_URL, STORAGE_BACKEND, AWS_ENDPOINT_URL, AWS_S3_BUCKET_NAME
+from config import AWS_ENDPOINT_URL, AWS_S3_BUCKET_NAME, DATABASE_URL, DB_BACKEND, STORAGE_BACKEND
 
-if not DATABASE_URL:
-    raise RuntimeError("❌ DATABASE_URL is required but not set")
-
+DATETIME_COLUMNS = {"expires_at", "created_at", "started_at"}
+BOOL_COLUMNS = {"expired", "delete_pending"}
 
 CREATE_FILES_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS files (
@@ -62,6 +68,7 @@ CREATE TABLE IF NOT EXISTS admins (
     created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
 );
 """
+
 CREATE_SETTINGS_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
@@ -76,13 +83,221 @@ INSERT INTO settings (key, value) VALUES
 ON CONFLICT (key) DO NOTHING;
 """
 
+SQLITE_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS files (
+    file_id TEXT PRIMARY KEY,
+    path TEXT NOT NULL,
+    name TEXT NOT NULL,
+    downloads INTEGER NOT NULL DEFAULT 0,
+    file_size INTEGER NOT NULL DEFAULT 0,
+    expires_at TEXT NULL,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now')),
+    backend TEXT NOT NULL DEFAULT 'local',
+    delete_pending INTEGER NOT NULL DEFAULT 0,
+    storage_target TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS pending_uploads (
+    file_id TEXT PRIMARY KEY,
+    path TEXT NOT NULL,
+    backend TEXT NOT NULL,
+    started_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now')),
+    storage_target TEXT NOT NULL,
+    multipart_id TEXT NULL
+);
+
+CREATE TABLE IF NOT EXISTS admins (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    email TEXT UNIQUE NOT NULL,
+    password_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now'))
+);
+
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_files_expires ON files (expires_at);
+CREATE INDEX IF NOT EXISTS idx_files_created ON files (created_at);
+
+INSERT OR IGNORE INTO settings (key, value) VALUES
+  ('default_max_downloads', '0'),
+  ('cleanup_enabled', 'true'),
+  ('storage_target', 'per-file');
+"""
+
+
 def storage_identity() -> str:
-    target = (str(Path("uploads").resolve()) if STORAGE_BACKEND == "local" else
-              f"{(AWS_ENDPOINT_URL or '').rstrip('/')}|{AWS_S3_BUCKET_NAME}")
+    target = (
+        str(Path("uploads").resolve())
+        if STORAGE_BACKEND == "local"
+        else f"{(AWS_ENDPOINT_URL or '').rstrip('/')}|{AWS_S3_BUCKET_NAME}"
+    )
     return STORAGE_BACKEND + ":" + hashlib.sha256(target.encode()).hexdigest()
 
 
 STORAGE_TARGET = storage_identity()
+
+
+def _to_iso_utc(dt: datetime) -> str:
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
+    return dt.strftime("%Y-%m-%dT%H:%M:%S.%f+00:00")
+
+
+def _parse_iso_utc(val: Any) -> Any:
+    if val is None or isinstance(val, datetime):
+        return val
+    if isinstance(val, str):
+        text = val.strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(text)
+            return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+        except ValueError:
+            return val
+    return val
+
+
+def _convert_param(value: Any) -> Any:
+    if isinstance(value, datetime):
+        return _to_iso_utc(value)
+    if isinstance(value, bool):
+        return 1 if value else 0
+    return value
+
+
+def _translate_sql(query: str, args: tuple[Any, ...]) -> tuple[str, list[Any]]:
+    sql = query
+    sql = re.sub(
+        r"NOW\(\)\s*-\s*INTERVAL\s*'1 day'",
+        "strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now', '-1 day')",
+        sql,
+        flags=re.IGNORECASE,
+    )
+    sql = re.sub(
+        r"\bNOW\(\)",
+        "strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now')",
+        sql,
+        flags=re.IGNORECASE,
+    )
+    sql = re.sub(r"\bILIKE\b", "LIKE", sql, flags=re.IGNORECASE)
+    sql = re.sub(r"\bFOR UPDATE\b", "", sql, flags=re.IGNORECASE)
+    sql = re.sub(r"\bTRUE\b", "1", sql, flags=re.IGNORECASE)
+    sql = re.sub(r"\bFALSE\b", "0", sql, flags=re.IGNORECASE)
+
+    ordered_params: list[Any] = []
+
+    def _replace_placeholder(match: re.Match) -> str:
+        idx = int(match.group(1)) - 1
+        ordered_params.append(_convert_param(args[idx]))
+        return "?"
+
+    sql = re.sub(r"\$(\d+)", _replace_placeholder, sql)
+    return sql, ordered_params
+
+
+def _convert_row(row: Optional[sqlite3.Row]) -> Optional[dict[str, Any]]:
+    if row is None:
+        return None
+    data = dict(row)
+    for k, v in list(data.items()):
+        if k in DATETIME_COLUMNS:
+            data[k] = _parse_iso_utc(v)
+        elif k in BOOL_COLUMNS and v is not None:
+            data[k] = bool(v)
+    return data
+
+
+class _SQLiteConnectionProxy:
+    def __init__(self, pool: "SQLitePool"):
+        self._pool = pool
+
+    @asynccontextmanager
+    async def transaction(self):
+        yield
+
+    async def execute(self, query: str, *args):
+        return await self._pool.execute(query, *args)
+
+    async def fetch(self, query: str, *args):
+        return await self._pool.fetch(query, *args)
+
+    async def fetchrow(self, query: str, *args):
+        return await self._pool.fetchrow(query, *args)
+
+    async def fetchval(self, query: str, *args):
+        return await self._pool.fetchval(query, *args)
+
+
+class SQLitePool:
+    def __init__(self, db_path: Path):
+        self._db_path = db_path
+        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL;")
+        self._conn.execute("PRAGMA synchronous=NORMAL;")
+        self._conn.execute("PRAGMA foreign_keys=ON;")
+        self._conn.executescript(SQLITE_SCHEMA_SQL)
+        self._conn.commit()
+        self._lock = asyncio.Lock()
+
+    def _run_execute(self, sql: str, params: list[Any]) -> str:
+        cur = self._conn.execute(sql, params)
+        self._conn.commit()
+        rc = cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else 0
+        head = sql.lstrip().split(None, 1)[0].upper() if sql.strip() else "OK"
+        if head in {"INSERT", "WITH"}:
+            return f"INSERT 0 {rc}"
+        return f"{head} {rc}"
+
+    def _run_fetch(self, sql: str, params: list[Any]) -> list[dict[str, Any]]:
+        cur = self._conn.execute(sql, params)
+        rows = cur.fetchall()
+        if cur.description is None or sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE", "WITH")):
+            self._conn.commit()
+        return [_convert_row(r) for r in rows]  # type: ignore[misc]
+
+    def _run_fetchrow(self, sql: str, params: list[Any]) -> Optional[dict[str, Any]]:
+        cur = self._conn.execute(sql, params)
+        row = cur.fetchone()
+        if sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE", "WITH")):
+            self._conn.commit()
+        return _convert_row(row)
+
+    async def execute(self, query: str, *args) -> str:
+        sql, params = _translate_sql(query, args)
+        async with self._lock:
+            return await asyncio.to_thread(self._run_execute, sql, params)
+
+    async def fetch(self, query: str, *args) -> list[dict[str, Any]]:
+        sql, params = _translate_sql(query, args)
+        async with self._lock:
+            return await asyncio.to_thread(self._run_fetch, sql, params)
+
+    async def fetchrow(self, query: str, *args) -> Optional[dict[str, Any]]:
+        sql, params = _translate_sql(query, args)
+        async with self._lock:
+            return await asyncio.to_thread(self._run_fetchrow, sql, params)
+
+    async def fetchval(self, query: str, *args) -> Any:
+        row = await self.fetchrow(query, *args)
+        if not row:
+            return None
+        return next(iter(row.values()))
+
+    @asynccontextmanager
+    async def acquire(self):
+        yield _SQLiteConnectionProxy(self)
+
+    async def close(self) -> None:
+        async with self._lock:
+            await asyncio.to_thread(self._conn.close)
 
 
 async def migrate_storage(conn):
@@ -102,22 +317,34 @@ async def migrate_storage(conn):
 
 
 class Database:
-    pool: asyncpg.Pool | None = None
+    pool: Any = None
 
     @classmethod
     async def connect(cls):
-        cls.pool = await asyncpg.create_pool(
-            DATABASE_URL,
-            min_size=1,
-            max_size=10,
-            command_timeout=60,
-            server_settings={"timezone": "UTC"},
-        )
-        await cls._init_schema()
-        print("PostgreSQL connected & schema ensured")
+        if DB_BACKEND == "postgres":
+            import asyncpg
+
+            cls.pool = await asyncpg.create_pool(
+                DATABASE_URL,
+                min_size=1,
+                max_size=10,
+                command_timeout=60,
+                server_settings={"timezone": "UTC"},
+            )
+            await cls._init_postgres_schema()
+            print("PostgreSQL connected & schema ensured")
+        else:
+            raw_path = DATABASE_URL
+            if raw_path.startswith("sqlite:///"):
+                raw_path = raw_path[len("sqlite:///") :]
+            elif raw_path.startswith("sqlite://"):
+                raw_path = raw_path[len("sqlite://") :]
+            db_path = Path(raw_path).resolve()
+            cls.pool = SQLitePool(db_path)
+            print(f"SQLite connected & schema ensured ({db_path})")
 
     @classmethod
-    async def _init_schema(cls):
+    async def _init_postgres_schema(cls):
         async with cls.pool.acquire() as conn, conn.transaction():
             await conn.execute(CREATE_FILES_TABLE_SQL)
             await conn.execute(CREATE_ADMINS_TABLE_SQL)
@@ -129,4 +356,5 @@ class Database:
     async def close(cls):
         if cls.pool:
             await cls.pool.close()
-            print("PostgreSQL connection closed")
+            cls.pool = None
+            print("Database connection closed")

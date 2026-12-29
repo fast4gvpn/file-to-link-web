@@ -10,61 +10,71 @@
 # distributed under the License is distributed on an "AS IS" BASIS,
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 
-import os
-import logging
 import asyncio
+import logging
+import os
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
+
 from fastapi import FastAPI, Request
 from fastapi.exceptions import HTTPException
-from contextlib import asynccontextmanager, AsyncExitStack, suppress
-from cache.redis import redis_client
-from fastapi.templating import Jinja2Templates
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
 from starlette.middleware.sessions import SessionMiddleware
 from starlette.responses import Response
 
-from config import ADMIN_ENABLED, BASE_URL, SESSION_SECRET
 from admin.bootstrap import bootstrap_admin
 from admin.routes import router as admin_router
-
-from app.state import cleanup_expired_files
 from api.routes import router as file_router
-from bot.bot import create_bot
+from app.state import cleanup_expired_files
+from cache.redis import redis_client
+from config import ADMIN_ENABLED, BASE_URL, DB_BACKEND, REDIS_BACKEND, SESSION_SECRET, SITE_NAME, TELEGRAM_ENABLED
 from db.database import Database
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+templates = Jinja2Templates(directory=os.path.join(BASE_DIR, "admin", "templates"))
+logger = logging.getLogger("uvicorn.error")
 
-templates = Jinja2Templates(
-    directory=os.path.join(BASE_DIR, "admin", "templates")
-)
 
 class CachedStaticFiles(StaticFiles):
     async def get_response(self, path: str, scope):
         response: Response = await super().get_response(path, scope)
         if response.status_code == 200:
-            response.headers["Cache-Control"] = (
-                "public, max-age=31536000, immutable"
-            )
+            response.headers["Cache-Control"] = "public, max-age=3600"
         return response
 
+
 @asynccontextmanager
-async def lifespan(app):
+async def lifespan(app: FastAPI):
     async with AsyncExitStack() as stack:
         stack.push_async_callback(redis_client.aclose)
         await redis_client.ping()
         stack.push_async_callback(Database.close)
         await Database.connect()
+
         if ADMIN_ENABLED:
             await bootstrap_admin()
-        tg_client = await create_bot()
-        await tg_client.start()
-        stack.push_async_callback(tg_client.stop)
-        stack.push_async_callback(tg_client.uploads.close)
-        workers = tg_client.dispatcher.handler_worker_tasks
-        if not any(not task.done() for task in workers):
-            raise RuntimeError("No active Telegram update workers")
-        logging.getLogger("uvicorn.error").info(
-            "Telegram @%s ready with /start, /mode and uploads", tg_client.me.username
-        )
+
+        if TELEGRAM_ENABLED:
+            from bot.bot import create_bot
+
+            tg_client = await create_bot()
+            await tg_client.start()
+            stack.push_async_callback(tg_client.stop)
+            stack.push_async_callback(tg_client.uploads.close)
+            workers = tg_client.dispatcher.handler_worker_tasks
+            if not any(not task.done() for task in workers):
+                raise RuntimeError("No active Telegram update workers")
+            logger.info(
+                "Telegram @%s ready with /start, /mode and uploads", tg_client.me.username
+            )
+        else:
+            logger.info(
+                "Running in standalone Web mode (db=%s, cache=%s). Set API_ID, API_HASH, BOT_TOKEN in .env to enable Telegram Bot.",
+                DB_BACKEND,
+                REDIS_BACKEND,
+            )
+
         cleanup = asyncio.create_task(cleanup_expired_files())
         try:
             yield
@@ -74,13 +84,18 @@ async def lifespan(app):
                 await cleanup
 
 
-app = FastAPI(title="Telegram File Link Bot", lifespan=lifespan)
+app = FastAPI(title=SITE_NAME, lifespan=lifespan)
 app.include_router(file_router)
 
 
 @app.get("/health")
 async def health():
-    return {"status": "ok"}
+    return {
+        "status": "ok",
+        "mode": "web+telegram" if TELEGRAM_ENABLED else "web",
+        "database": DB_BACKEND,
+        "cache": REDIS_BACKEND,
+    }
 
 
 if ADMIN_ENABLED:
@@ -88,46 +103,60 @@ if ADMIN_ENABLED:
         SessionMiddleware,
         secret_key=SESSION_SECRET,
         same_site="lax",
-        https_only=not BASE_URL.startswith(("http://localhost:", "http://127.0.0.1:")),
+        https_only=BASE_URL.startswith("https://")
+        and not BASE_URL.startswith(("http://localhost", "http://127.0.0.1")),
     )
     app.include_router(admin_router)
 
 app.mount(
     "/static",
-    CachedStaticFiles(directory="static"),
+    CachedStaticFiles(directory=os.path.join(BASE_DIR, "static")),
     name="static",
 )
+
 
 @app.exception_handler(HTTPException)
 async def custom_http_exception_handler(
     request: Request,
     exc: HTTPException,
 ):
+    if request.url.path.startswith("/api/"):
+        return JSONResponse(
+            {"detail": exc.detail},
+            status_code=exc.status_code,
+            headers=exc.headers,
+        )
+
     context = {
         "request": request,
+        "site_name": SITE_NAME,
         "title": "Error",
-        "icon": "⚠️",
         "message": exc.detail,
         "hint": None,
+        "back_url": "/",
     }
 
     if exc.status_code == 404:
         context.update(
             title="File Not Found",
-            icon="🔍",
             message="This download link is invalid or no longer available.",
             hint="The file may have expired or been deleted by the owner.",
         )
-
     elif exc.status_code == 403:
         context.update(
             title="Access Denied",
-            icon="⛔",
-            message="You are not allowed to access this file.",
+            message="You are not allowed to access this resource.",
+        )
+    elif exc.status_code == 413:
+        context.update(
+            title="File Too Large",
+            message=exc.detail,
         )
 
     return templates.TemplateResponse(
-        request, "error.html",
+        request,
+        "error.html",
         context,
-        status_code=exc.status_code, headers=exc.headers,
+        status_code=exc.status_code,
+        headers=exc.headers,
     )

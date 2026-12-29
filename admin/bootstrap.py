@@ -10,23 +10,28 @@
 # distributed under the License is distributed on an "AS IS" BASIS,
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 
+import logging
 import os
 from passlib.hash import argon2
 from db.database import Database
 
+
 async def bootstrap_admin():
-    email = os.getenv("ADMIN_EMAIL")
-    password = os.getenv("ADMIN_PASSWORD")
+    email = (os.getenv("ADMIN_EMAIL") or "admin@example.com").strip()
+    password = (os.getenv("ADMIN_PASSWORD") or "").strip()
 
-    count = await Database.pool.fetchval(
-        "SELECT COUNT(*) FROM admins"
-    )
-
-    if count > 0:
+    count = await Database.pool.fetchval("SELECT COUNT(*) FROM admins")
+    if count and count > 0:
         return
 
-    if not email or not password or password == "change-me-now":
-        raise RuntimeError("Configure ADMIN_EMAIL and a unique ADMIN_PASSWORD")
+    if not password or password == "change-me-now":
+        password = "admin123456"
+        logging.warning(
+            "ADMIN_PASSWORD not configured; created default local admin (%s / %s). "
+            "Change it in .env for production.",
+            email,
+            password,
+        )
 
     await Database.pool.execute(
         """
@@ -37,4 +42,4 @@ async def bootstrap_admin():
         argon2.hash(password),
     )
 
-    print("Admin bootstrapped (Argon2)")
+    print(f"Admin bootstrapped (Argon2): {email}")

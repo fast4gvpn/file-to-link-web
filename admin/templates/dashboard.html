@@ -14,6 +14,9 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 {% extends "base.html" %}
 {% set page = "dashboard" %}
 {% block title %}Dashboard{% endblock %}
+{% block head_extra %}
+  <script defer src="/static/js/web.js?v=4"></script>
+{% endblock %}
 {% block content %}
   <div class="overview">
     <h1>File library</h1>
@@ -32,7 +35,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
       {% if query %}<a href="/admin/">Clear</a>{% endif %}
     </form>
     {% if files %}
-      <table aria-label="Files by download count">
+      <table aria-label="Files list">
         <thead>
           <tr><th>File name</th><th class="count">Downloads</th><th>Status</th><th class="actions">Actions</th></tr>
         </thead>
@@ -43,7 +46,11 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
                 <div class="filename">
                   {% set ext = f.name.rsplit('.', 1)[-1] %}
                   <span class="extension" aria-hidden="true">{{ ext|upper if '.' in f.name and 0 < ext|length <= 4 else 'FILE' }}</span>
-                  <bdi>{{ f.name }}</bdi>
+                  {% if not f.expired %}
+                    <a href="/f/{{ f.file_id }}" class="file-link"><bdi>{{ f.name }}</bdi></a>
+                  {% else %}
+                    <bdi>{{ f.name }}</bdi>
+                  {% endif %}
                 </div>
               </th>
               <td class="count">{{ f.downloads }}<span> download{{ 's' if f.downloads != 1 }}</span></td>
@@ -59,6 +66,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
               <td class="actions">
                 <div>
                   {% if not f.expired %}
+                    <button type="button" class="copy-btn" data-copy-path="/file/{{ f.file_id }}">Copy</button>
                     <form method="post" action="/admin/file/{{ f.file_id }}/disable"
                           data-confirm="Disable the link for {{ f.name }}? Automatic cleanup may delete the file.">
                       <button aria-label="Disable link for {{ f.name }}">Disable</button>
@@ -75,10 +83,10 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
         </tbody>
       </table>
       {% if files|length == 50 %}
-        <p class="limit">Showing the first 50 files by download count. Search by name to narrow the list.</p>
+        <p class="limit">Showing the first 50 files. Search by name to narrow the list.</p>
       {% endif %}
     {% else %}
-      <p class="empty">{{ 'No files match your search.' if query else 'No files yet. Upload a file through the Telegram bot to see it here.' }}</p>
+      <p class="empty">{{ 'No files match your search.' if query else 'No files yet. Upload a file on the home page or through the Telegram bot.' }}</p>
     {% endif %}
   </section>
 

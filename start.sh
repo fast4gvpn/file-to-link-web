@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+
+if [ ! -d ".venv" ]; then
+  python3 -m venv .venv
+  .venv/bin/pip install --upgrade pip
+  .venv/bin/pip install -r requirements-web.txt
+fi
+
+PORT="${PORT:-8000}"
+HOST="${HOST:-0.0.0.0}"
+exec .venv/bin/uvicorn app.main:app --host "$HOST" --port "$PORT"

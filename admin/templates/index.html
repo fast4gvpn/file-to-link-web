@@ -1,0 +1,117 @@
+{% extends "base.html" %}
+{% set page = "home" %}
+{% block title %}File to Link{% endblock %}
+{% block head_extra %}
+  <script defer src="/static/js/web.js?v=4"></script>
+{% endblock %}
+{% block content %}
+  <div class="overview hero-overview">
+    <div>
+      <div class="mode-badges">
+        <span class="badge badge-web">Web Portal</span>
+        {% if telegram_enabled %}
+          <span class="badge badge-tg">Telegram Bot Connected</span>
+        {% else %}
+          <span class="badge badge-muted">Standalone Web Mode</span>
+        {% endif %}
+        <span class="badge badge-muted">Storage: {{ storage_backend|upper }}</span>
+      </div>
+      <h1>Chuyển tệp thành link tải trực tiếp</h1>
+      <p class="subtitle">Tải lên tài liệu, ảnh, video hoặc âm thanh để tạo liên kết tải trực tiếp hỗ trợ tốc độ cao (HTTP Range 206) và tự động hết hạn theo TTL.</p>
+    </div>
+    <dl class="numbers">
+      <div><dt>Tệp hoạt động</dt><dd id="stat-active">{{ stats.active_files if stats else 0 }}</dd></div>
+      <div><dt>Lượt tải</dt><dd id="stat-downloads">{{ stats.total_downloads if stats else 0 }}</dd></div>
+      <div><dt>Dung lượng</dt><dd>{{ used_human }}</dd></div>
+    </dl>
+  </div>
+
+  {% if web_upload_enabled %}
+  <section class="panel upload-panel" aria-label="Tải tệp lên">
+    <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Chọn hoặc kéo thả tệp để tải lên">
+      <input type="file" id="file-input" multiple hidden>
+      <div class="dropzone-icon" aria-hidden="true">
+        <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+          <polyline points="17 8 12 3 7 8"/>
+          <line x1="12" y1="3" x2="12" y2="15"/>
+        </svg>
+      </div>
+      <h2>Kéo thả tệp vào đây hoặc bấm để chọn tệp</h2>
+      <p class="hint">
+        Hỗ trợ mọi định dạng (video, ảnh, âm thanh, ZIP, APK, PDF...)
+        {% if max_file_mb %} — Tối đa <strong>{{ max_file_mb }} MB</strong> / tệp{% endif %}
+      </p>
+      <button type="button" id="pick-files-btn" class="primary">Chọn tệp từ thiết bị</button>
+    </div>
+
+    <div class="ttl-bar">
+      <span class="ttl-label">Thời gian hết hạn (TTL):</span>
+      <div class="ttl-pills" role="radiogroup" aria-label="Chọn thời gian hết hạn">
+        <button type="button" class="pill is-active" data-ttl="0">Không hết hạn</button>
+        <button type="button" class="pill" data-ttl="1800">30 phút</button>
+        <button type="button" class="pill" data-ttl="7200">2 giờ</button>
+        <button type="button" class="pill" data-ttl="86400">1 ngày</button>
+        <button type="button" class="pill" data-ttl="604800">7 ngày</button>
+      </div>
+      <div class="ttl-custom">
+        <label for="custom-ttl-min">Tùy chỉnh (phút):</label>
+        <input type="number" id="custom-ttl-min" min="0" max="525600" placeholder="0 = vĩnh viễn">
+      </div>
+    </div>
+
+    <div id="upload-queue" class="upload-queue" hidden></div>
+    <div id="upload-results" class="upload-results" hidden></div>
+  </section>
+  {% endif %}
+
+  <section class="panel library recent-section" aria-label="Tệp vừa tạo gần đây">
+    <div class="section-head">
+      <div>
+        <h2>Liên kết đang hoạt động gần đây</h2>
+        <p class="hint">Bấm vào tên tệp để xem trang chia sẻ &amp; phát trực tiếp, hoặc sao chép nhanh link tải.</p>
+      </div>
+      {% if admin_enabled %}
+        <a href="/admin/" class="btn-outline">Mở Admin Dashboard</a>
+      {% endif %}
+    </div>
+
+    <div id="recent-list-wrap">
+      {% if recent_files %}
+        <table aria-label="Danh sách tệp gần đây">
+          <thead>
+            <tr>
+              <th>Tên tệp</th>
+              <th class="size-col">Kích thước</th>
+              <th class="count">Lượt tải</th>
+              <th class="actions">Thao tác</th>
+            </tr>
+          </thead>
+          <tbody id="recent-tbody">
+            {% for f in recent_files %}
+              <tr>
+                <th scope="row">
+                  <div class="filename">
+                    {% set ext = f.name.rsplit('.', 1)[-1] %}
+                    <span class="extension" aria-hidden="true">{{ ext|upper if '.' in f.name and 0 < ext|length <= 4 else 'FILE' }}</span>
+                    <a href="/f/{{ f.file_id }}" class="file-link"><bdi>{{ f.name }}</bdi></a>
+                  </div>
+                </th>
+                <td class="size-col">{{ f.size_human }}</td>
+                <td class="count">{{ f.downloads }}<span> lượt tải</span></td>
+                <td class="actions">
+                  <div>
+                    <button type="button" class="copy-btn" data-copy="{{ f.download_url }}">Copy link</button>
+                    <a href="/file/{{ f.file_id }}" class="btn-dl">Tải về</a>
+                  </div>
+                </td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      {% else %}
+        <p class="empty" id="recent-empty">Chưa có tệp nào. Hãy kéo thả tệp ở khung phía trên để tạo link tải trực tiếp đầu tiên.</p>
+      {% endif %}
+    </div>
+  </section>
+{% endblock %}

@@ -1,23 +1,25 @@
 <!-- Copyright 2025 Aman. Licensed under the Apache License, Version 2.0. -->
 <!doctype html>
-<html lang="en">
+<html lang="vi">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{% block title %}{% endblock %} | Telegram File Link</title>
-  <link rel="stylesheet" href="/static/css/admin.css?v=2">
-  <script defer src="/static/js/admin.js?v=2"></script>
+  <title>{% block title %}{% endblock %} | {{ site_name or 'Telegram File Link' }}</title>
+  <link rel="stylesheet" href="/static/css/admin.css?v=4">
+  <script defer src="/static/js/admin.js?v=4"></script>
+  {% block head_extra %}{% endblock %}
 </head>
 <body class="{{ page }}">
   <header>
     <div class="wrap bar">
-      <strong class="brand">Telegram <span>File Link</span></strong>
-      {% if page in ('dashboard', 'settings') %}
-        <nav aria-label="Administration">
-          <a href="/admin/" {% if page == 'dashboard' %}aria-current="page"{% endif %}>Dashboard</a>
+      <a href="/" class="brand-link"><strong class="brand">Telegram <span>File Link</span></strong></a>
+      <nav aria-label="Primary navigation">
+        <a href="/" {% if page == 'home' %}aria-current="page"{% endif %}>Upload</a>
+        <a href="/admin/" {% if page == 'dashboard' %}aria-current="page"{% endif %}>Dashboard</a>
+        {% if page in ('dashboard', 'settings') %}
           <a href="/admin/settings" {% if page == 'settings' %}aria-current="page"{% endif %}>Settings</a>
-        </nav>
-      {% endif %}
+        {% endif %}
+      </nav>
       <button type="button" id="theme-toggle" hidden>Dark mode</button>
       {% if page in ('dashboard', 'settings') %}
         <form method="post" action="/admin/logout">

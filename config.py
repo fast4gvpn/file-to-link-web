@@ -10,23 +10,27 @@
 # distributed under the License is distributed on an "AS IS" BASIS,
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 
-import os
+from __future__ import annotations
+
 import logging
+import os
 import secrets
+from typing import Optional
 from urllib.parse import urlsplit
+
 from dotenv import load_dotenv
 
 load_dotenv(encoding="utf-8-sig")
 
 
-def str2bool(v):
+def str2bool(v) -> bool:
     return str(v).lower() in ("1", "true", "yes", "on")
 
 
 def env_int(name: str, default=None):
     try:
         value = os.getenv(name)
-        return int(value) if value is not None else default
+        return int(value) if value not in (None, "") else default
     except ValueError as exc:
         raise RuntimeError(f"{name} must be an integer") from exc
 
@@ -37,40 +41,62 @@ def require(name: str) -> str:
         raise RuntimeError(f"{name} is required")
     return value
 
-def normalize_base_url(value: str | None) -> str:
+
+def normalize_base_url(value: Optional[str]) -> str:
     if not value:
-        return "http://localhost:8000"
+        return "http://127.0.0.1:8000"
     if value.startswith("http://") or value.startswith("https://"):
         return value
     return f"https://{value}"
 
-API_ID = int(require("API_ID"))
-API_HASH = require("API_HASH")
-BOT_TOKEN = require("BOT_TOKEN")
 
-BASE_URL = normalize_base_url(os.getenv("BASE_URL")).rstrip("/")
-DATABASE_URL = require("DATABASE_URL")
-REDIS_URL = require("REDIS_URL")
+_RAW_API_ID = (os.getenv("API_ID") or "").strip()
+_RAW_API_HASH = (os.getenv("API_HASH") or "").strip()
+_RAW_BOT_TOKEN = (os.getenv("BOT_TOKEN") or "").strip()
 
-GLOBAL_RATE_LIMIT_REQUESTS = env_int("GLOBAL_RATE_LIMIT_REQUESTS", 60)
+_PLACEHOLDER_HASHES = {"", "your_api_hash", "changeme"}
+_PLACEHOLDER_TOKENS = {"", "your_bot_token", "changeme"}
+
+API_ID: Optional[int] = int(_RAW_API_ID) if _RAW_API_ID.isdigit() else None
+API_HASH: Optional[str] = None if _RAW_API_HASH.lower() in _PLACEHOLDER_HASHES else _RAW_API_HASH
+BOT_TOKEN: Optional[str] = None if _RAW_BOT_TOKEN.lower() in _PLACEHOLDER_TOKENS else _RAW_BOT_TOKEN
+
+TELEGRAM_ENABLED: bool = bool(API_ID and API_HASH and BOT_TOKEN and _RAW_API_ID != "123456")
+
+SITE_NAME = (os.getenv("SITE_NAME") or "Telegram File Link").strip()
+WEB_UPLOAD_ENABLED = str2bool(os.getenv("WEB_UPLOAD_ENABLED", "true"))
+
+BASE_URL = normalize_base_url(
+    os.getenv("BASE_URL")
+    or os.getenv("RENDER_EXTERNAL_URL")
+    or os.getenv("RAILWAY_PUBLIC_DOMAIN")
+    or os.getenv("KOYEB_PUBLIC_DOMAIN")
+).rstrip("/")
+
+DATABASE_URL = (os.getenv("DATABASE_URL") or "sqlite:///data/filelink.db").strip()
+DB_BACKEND = "postgres" if DATABASE_URL.startswith(("postgresql://", "postgres://")) else "sqlite"
+
+REDIS_URL = (os.getenv("REDIS_URL") or "").strip()
+REDIS_BACKEND = "redis" if REDIS_URL.startswith(("redis://", "rediss://", "unix://")) else "memory"
+
+GLOBAL_RATE_LIMIT_REQUESTS = env_int("GLOBAL_RATE_LIMIT_REQUESTS", 120)
 GLOBAL_RATE_LIMIT_WINDOW = env_int("GLOBAL_RATE_LIMIT_WINDOW", 10)
 
+_ALLOWED_RAW = (os.getenv("ALLOWED_USER_IDS") or "").strip()
 ALLOWED_USER_IDS = (
-    list(map(int, os.getenv("ALLOWED_USER_IDS").split(",")))
-    if os.getenv("ALLOWED_USER_IDS")
+    [int(x.strip()) for x in _ALLOWED_RAW.split(",") if x.strip()]
+    if _ALLOWED_RAW
     else None
 )
 
-ADMIN_ENABLED = str2bool(os.getenv("ADMIN_ENABLED", "false"))
+ADMIN_ENABLED = str2bool(os.getenv("ADMIN_ENABLED", "true"))
 
-MAX_FILE_MB = env_int("MAX_FILE_MB", None)
-
+MAX_FILE_MB = env_int("MAX_FILE_MB", 512)
 MAX_CONCURRENT_TRANSFERS = env_int("MAX_CONCURRENT_TRANSFERS", 3)
-
 MAX_PENDING_UPLOADS = env_int("MAX_PENDING_UPLOADS", 6)
 MIN_FREE_DISK_MB = env_int("MIN_FREE_DISK_MB", 128)
 
-STORAGE_BACKEND = os.getenv("STORAGE_BACKEND", "local")
+STORAGE_BACKEND = (os.getenv("STORAGE_BACKEND") or "local").strip()
 
 AWS_ENDPOINT_URL = os.getenv("AWS_ENDPOINT_URL") or None
 AWS_S3_BUCKET_NAME = os.getenv("AWS_S3_BUCKET_NAME")
@@ -96,9 +122,9 @@ if MAX_FILE_MB is not None and MAX_FILE_MB <= 0:
     raise RuntimeError("MAX_FILE_MB must be positive or unset")
 
 
-def session_key(value: str | None) -> str:
+def session_key(value: Optional[str]) -> str:
     if value and len(value.strip()) >= 32 and value.strip() != "change-this-to-a-long-random-string":
-        return value
+        return value.strip()
     logging.warning(
         "Using a temporary admin session key. Set a random SESSION_SECRET of at least "
         "32 characters to keep sessions valid across restarts."

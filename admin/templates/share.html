@@ -1,0 +1,61 @@
+{% extends "base.html" %}
+{% set page = "share" %}
+{% block title %}{{ file.name }}{% endblock %}
+{% block head_extra %}
+  <script defer src="/static/js/web.js?v=4"></script>
+{% endblock %}
+{% block content %}
+  <section class="panel share-card">
+    <div class="share-header">
+      <span class="extension ext-lg" aria-hidden="true">{{ ext }}</span>
+      <div class="share-title-wrap">
+        <h1><bdi>{{ file.name }}</bdi></h1>
+        <div class="share-meta">
+          <span>Dung lượng: <strong>{{ size_human }}</strong></span>
+          <span>Lượt tải: <strong>{{ file.downloads }}</strong></span>
+          {% if file.expires_at %}
+            <span class="expiring">Hết hạn sau: <strong id="expiry-countdown" data-expires="{{ file.expires_at.isoformat() }}">{{ file.expires_at.strftime('%d %b %Y %H:%M UTC') }}</strong></span>
+          {% else %}
+            <span class="active">Thời hạn: <strong>Không hết hạn</strong></span>
+          {% endif %}
+        </div>
+      </div>
+    </div>
+
+    {% if preview_kind == 'image' %}
+      <div class="preview-box">
+        <img src="{{ inline_url }}" alt="{{ file.name }}" loading="lazy">
+      </div>
+    {% elif preview_kind == 'video' %}
+      <div class="preview-box">
+        <video controls preload="metadata" src="{{ inline_url }}"></video>
+      </div>
+    {% elif preview_kind == 'audio' %}
+      <div class="preview-box preview-audio">
+        <audio controls preload="metadata" src="{{ inline_url }}"></audio>
+      </div>
+    {% elif preview_kind == 'pdf' %}
+      <div class="preview-box preview-pdf">
+        <iframe src="{{ inline_url }}" title="{{ file.name }}"></iframe>
+      </div>
+    {% endif %}
+
+    <div class="share-actions">
+      <a href="{{ download_url }}" class="primary btn-lg">Tải xuống trực tiếp ({{ size_human }})</a>
+      <button type="button" class="btn-outline copy-btn" data-copy="{{ download_url }}">Sao chép Direct Link</button>
+      <button type="button" class="btn-outline copy-btn" data-copy="{{ share_url }}">Sao chép link trang này</button>
+    </div>
+
+    <div class="link-box">
+      <label for="direct-link-input">Direct Download URL (hỗ trợ IDM / HTTP Range 206)</label>
+      <div class="link-row">
+        <input id="direct-link-input" type="text" readonly value="{{ download_url }}">
+        <button type="button" class="primary copy-btn" data-copy="{{ download_url }}">Copy</button>
+      </div>
+    </div>
+  </section>
+
+  <div class="back-row">
+    <a href="/">← Tải lên tệp mới</a>
+  </div>
+{% endblock %}
