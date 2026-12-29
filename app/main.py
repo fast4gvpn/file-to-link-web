@@ -27,8 +27,18 @@ from admin.bootstrap import bootstrap_admin
 from admin.routes import router as admin_router
 from api.routes import router as file_router
 from app.state import cleanup_expired_files
+from app.tg_storage import tg_drive
 from cache.redis import redis_client
-from config import ADMIN_ENABLED, BASE_URL, DB_BACKEND, REDIS_BACKEND, SESSION_SECRET, SITE_NAME, TELEGRAM_ENABLED
+from config import (
+    ADMIN_ENABLED,
+    BASE_URL,
+    DB_BACKEND,
+    REDIS_BACKEND,
+    SESSION_SECRET,
+    SITE_NAME,
+    STORAGE_BACKEND,
+    TELEGRAM_ENABLED,
+)
 from db.database import Database
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -51,6 +61,7 @@ async def lifespan(app: FastAPI):
         await redis_client.ping()
         stack.push_async_callback(Database.close)
         await Database.connect()
+        stack.push_async_callback(tg_drive.close_all)
 
         if ADMIN_ENABLED:
             await bootstrap_admin()
@@ -66,12 +77,13 @@ async def lifespan(app: FastAPI):
             if not any(not task.done() for task in workers):
                 raise RuntimeError("No active Telegram update workers")
             logger.info(
-                "Telegram @%s ready with /start, /mode and uploads", tg_client.me.username
+                "Telegram Bot @%s ready", tg_client.me.username
             )
         else:
             logger.info(
-                "%s running in standalone Web mode (db=%s, cache=%s).",
+                "%s started (storage=%s, db=%s, cache=%s).",
                 SITE_NAME,
+                STORAGE_BACKEND,
                 DB_BACKEND,
                 REDIS_BACKEND,
             )
@@ -86,29 +98,33 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title=SITE_NAME, lifespan=lifespan)
+
+# Always enable SessionMiddleware so Telegram web login & admin sessions work seamlessly
+app.add_middleware(
+    SessionMiddleware,
+    secret_key=SESSION_SECRET,
+    same_site="lax",
+    https_only=BASE_URL.startswith("https://")
+    and not BASE_URL.startswith(("http://localhost", "http://127.0.0.1")),
+)
+
 app.include_router(file_router)
+if ADMIN_ENABLED:
+    app.include_router(admin_router)
 
 
 @app.get("/health")
 async def health():
+    acc = await tg_drive.get_account_row()
     return {
         "status": "ok",
         "site": SITE_NAME,
-        "mode": "web+telegram" if TELEGRAM_ENABLED else "web",
+        "storage": STORAGE_BACKEND,
+        "telegram_logged_in": bool(acc),
         "database": DB_BACKEND,
         "cache": REDIS_BACKEND,
     }
 
-
-if ADMIN_ENABLED:
-    app.add_middleware(
-        SessionMiddleware,
-        secret_key=SESSION_SECRET,
-        same_site="lax",
-        https_only=BASE_URL.startswith("https://")
-        and not BASE_URL.startswith(("http://localhost", "http://127.0.0.1")),
-    )
-    app.include_router(admin_router)
 
 app.mount(
     "/static",

@@ -8,7 +8,37 @@
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => {
       statusToast.textContent = "";
-    }, 2800);
+    }, 3000);
+  }
+
+  function escapeHtml(str) {
+    return String(str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function formatBytes(bytes) {
+    const units = ["B", "KB", "MB", "GB", "TB"];
+    let val = Number(bytes) || 0;
+    let i = 0;
+    while (val >= 1024 && i < units.length - 1) {
+      val /= 1024;
+      i++;
+    }
+    return i === 0 ? `${Math.round(val)} B` : `${val.toFixed(2)} ${units[i]}`;
+  }
+
+  function formatEta(seconds) {
+    if (!isFinite(seconds) || seconds <= 0) return "";
+    if (seconds < 60) return `còn ${Math.ceil(seconds)}s`;
+    const m = Math.floor(seconds / 60);
+    const s = Math.ceil(seconds % 60);
+    if (m < 60) return `còn ${m}p ${s}s`;
+    const h = Math.floor(m / 60);
+    return `còn ${h}g ${m % 60}p`;
   }
 
   async function copyText(text) {
@@ -44,7 +74,286 @@
     if (value) copyText(value);
   });
 
-  // Đếm ngược thời gian hết hạn trên trang chia sẻ
+  // ==========================================
+  // 1. Trang đăng nhập tài khoản Telegram (/login)
+  // ==========================================
+  const formPhone = document.getElementById("tg-step-phone");
+  const formCode = document.getElementById("tg-step-code");
+  const form2fa = document.getElementById("tg-step-2fa");
+  const authErr = document.getElementById("tg-auth-error");
+
+  if (formPhone && formCode && form2fa) {
+    let loginToken = "";
+
+    function showAuthError(msg) {
+      if (!authErr) return;
+      if (!msg) {
+        authErr.hidden = true;
+        authErr.textContent = "";
+      } else {
+        authErr.textContent = msg;
+        authErr.hidden = false;
+      }
+    }
+
+    formPhone.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      showAuthError("");
+      const btn = document.getElementById("btn-send-code");
+      btn.disabled = true;
+      btn.textContent = "Đang gửi mã...";
+
+      const apiIdEl = document.getElementById("tg-api-id");
+      const apiHashEl = document.getElementById("tg-api-hash");
+      const phoneEl = document.getElementById("tg-phone");
+
+      try {
+        const res = await fetch("/api/tg/auth/send-code", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            api_id: apiIdEl ? apiIdEl.value.trim() : "",
+            api_hash: apiHashEl ? apiHashEl.value.trim() : "",
+            phone: phoneEl ? phoneEl.value.trim() : "",
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.detail || "Không thể gửi mã xác thực.");
+        loginToken = data.login_token;
+        formPhone.hidden = true;
+        formCode.hidden = false;
+        showToast("Đã gửi mã xác thực tới ứng dụng Telegram của bạn!");
+      } catch (err) {
+        showAuthError(err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Gửi mã xác thực Telegram";
+      }
+    });
+
+    const backBtn = document.getElementById("btn-back-phone");
+    if (backBtn) {
+      backBtn.addEventListener("click", () => {
+        showAuthError("");
+        formCode.hidden = true;
+        form2fa.hidden = true;
+        formPhone.hidden = false;
+      });
+    }
+
+    formCode.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      showAuthError("");
+      const btn = document.getElementById("btn-verify-code");
+      btn.disabled = true;
+      btn.textContent = "Đang xác nhận...";
+      const code = document.getElementById("tg-code").value.trim();
+
+      try {
+        const res = await fetch("/api/tg/auth/verify-code", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ login_token: loginToken, code }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (data.need_2fa) {
+          formCode.hidden = true;
+          form2fa.hidden = false;
+          showToast("Vui lòng nhập mật khẩu 2FA Telegram.");
+          return;
+        }
+        if (!res.ok || !data.ok) throw new Error(data.detail || "Mã xác thực không đúng.");
+        showToast("Đăng nhập Telegram thành công!");
+        window.location.href = "/";
+      } catch (err) {
+        showAuthError(err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Xác nhận đăng nhập";
+      }
+    });
+
+    form2fa.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      showAuthError("");
+      const btn = document.getElementById("btn-verify-2fa");
+      btn.disabled = true;
+      btn.textContent = "Đang xác thực 2FA...";
+      const password = document.getElementById("tg-2fa").value;
+
+      try {
+        const res = await fetch("/api/tg/auth/verify-2fa", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ login_token: loginToken, password }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.ok) throw new Error(data.detail || "Mật khẩu 2FA không đúng.");
+        showToast("Đăng nhập Telegram thành công!");
+        window.location.href = "/";
+      } catch (err) {
+        showAuthError(err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Hoàn tất đăng nhập";
+      }
+    });
+  }
+
+  // ==========================================
+  // 2. Đăng xuất Telegram & Đổi kênh lưu trữ
+  // ==========================================
+  const tgLogoutBtn = document.getElementById("btn-tg-logout");
+  if (tgLogoutBtn) {
+    tgLogoutBtn.addEventListener("click", async () => {
+      if (!window.confirm("Bạn muốn đăng xuất tài khoản Telegram khỏi TeleDrive?")) return;
+      tgLogoutBtn.disabled = true;
+      await fetch("/api/tg/logout", { method: "POST" }).catch(() => {});
+      window.location.href = "/login";
+    });
+  }
+
+  const loadDialogsBtn = document.getElementById("btn-load-dialogs");
+  const dialogSelect = document.getElementById("storage-target-select");
+  const currentStorageTitle = document.getElementById("current-storage-title");
+
+  if (loadDialogsBtn && dialogSelect) {
+    loadDialogsBtn.addEventListener("click", async () => {
+      loadDialogsBtn.disabled = true;
+      loadDialogsBtn.textContent = "Đang tải danh sách...";
+      try {
+        const res = await fetch("/api/tg/dialogs");
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.detail || "Không thể tải danh sách kênh.");
+        dialogSelect.innerHTML = "";
+        (data.targets || []).forEach((t) => {
+          const opt = document.createElement("option");
+          opt.value = t.id;
+          opt.textContent = t.title;
+          if (String(t.id) === String(data.current_id)) opt.selected = true;
+          dialogSelect.appendChild(opt);
+        });
+        dialogSelect.hidden = false;
+        loadDialogsBtn.textContent = "Làm mới kênh";
+      } catch (err) {
+        showToast(err.message);
+        loadDialogsBtn.textContent = "Đổi kênh lưu trữ";
+      } finally {
+        loadDialogsBtn.disabled = false;
+      }
+    });
+
+    dialogSelect.addEventListener("change", async () => {
+      const opt = dialogSelect.options[dialogSelect.selectedIndex];
+      if (!opt) return;
+      try {
+        const res = await fetch("/api/tg/storage", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ chat_id: opt.value, title: opt.textContent }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.detail || "Không thể lưu kênh mới.");
+        if (currentStorageTitle) currentStorageTitle.textContent = data.title;
+        showToast(`Đã chuyển kho lưu trữ sang: ${data.title}`);
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+  }
+
+  // ==========================================
+  // 3. Duyệt & tạo link từ tệp đã có trong Telegram
+  // ==========================================
+  const loadTgFilesBtn = document.getElementById("btn-load-tg-files");
+  const tgFilesWrap = document.getElementById("tg-files-wrap");
+
+  if (loadTgFilesBtn && tgFilesWrap) {
+    loadTgFilesBtn.addEventListener("click", async () => {
+      loadTgFilesBtn.disabled = true;
+      loadTgFilesBtn.textContent = "Đang tải từ Telegram...";
+      try {
+        const res = await fetch("/api/tg/messages?limit=30");
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.detail || "Không thể tải tệp từ Telegram.");
+        const files = data.files || [];
+        if (!files.length) {
+          tgFilesWrap.innerHTML = `<p class="empty">Không tìm thấy tệp nào trong "${escapeHtml(data.storage_title || "Telegram")}".</p>`;
+        } else {
+          const rows = files
+            .map((f) => {
+              const extRaw = f.name.includes(".") ? f.name.split(".").pop().toUpperCase() : "TỆP";
+              const ext = extRaw.length > 0 && extRaw.length <= 4 ? extRaw : "TỆP";
+              return `
+                <tr>
+                  <th scope="row">
+                    <div class="filename">
+                      <span class="extension" aria-hidden="true">${escapeHtml(ext)}</span>
+                      <bdi>${escapeHtml(f.name)}</bdi>
+                    </div>
+                  </th>
+                  <td class="size-col">${escapeHtml(f.size_human)}</td>
+                  <td class="actions">
+                    <div>
+                      <button type="button" class="primary import-tg-btn"
+                        data-msg-id="${f.message_id}"
+                        data-chat-id="${escapeHtml(f.chat_id)}"
+                        data-name="${escapeHtml(f.name)}"
+                        data-size="${f.size}">Tạo link chia sẻ</button>
+                    </div>
+                  </td>
+                </tr>`;
+            })
+            .join("");
+          tgFilesWrap.innerHTML = `
+            <table aria-label="Tệp có sẵn trên Telegram">
+              <thead>
+                <tr><th>Tên tệp</th><th class="size-col">Kích thước</th><th class="actions">Thao tác</th></tr>
+              </thead>
+              <tbody>${rows}</tbody>
+            </table>`;
+        }
+      } catch (err) {
+        showToast(err.message);
+      } finally {
+        loadTgFilesBtn.disabled = false;
+        loadTgFilesBtn.textContent = "Tải danh sách từ Telegram";
+      }
+    });
+
+    tgFilesWrap.addEventListener("click", async (e) => {
+      const btn = e.target.closest(".import-tg-btn");
+      if (!btn) return;
+      btn.disabled = true;
+      btn.textContent = "Đang tạo...";
+      try {
+        const res = await fetch("/api/tg/import", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            message_id: parseInt(btn.dataset.msgId, 10),
+            chat_id: btn.dataset.chatId,
+            name: btn.dataset.name,
+            size: parseInt(btn.dataset.size, 10),
+            ttl: selectedTtl || 0,
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.detail || "Không thể tạo liên kết.");
+        btn.textContent = "Đã tạo link";
+        renderResult(data);
+        copyText(data.download_url);
+      } catch (err) {
+        showToast(err.message);
+        btn.disabled = false;
+        btn.textContent = "Tạo link chia sẻ";
+      }
+    });
+  }
+
+  // ==========================================
+  // 4. Đếm ngược thời gian hết hạn trên trang chia sẻ
+  // ==========================================
   const countdownEl = document.getElementById("expiry-countdown");
   if (countdownEl && countdownEl.dataset.expires) {
     const target = new Date(countdownEl.dataset.expires).getTime();
@@ -69,7 +378,10 @@
     setInterval(tick, 1000);
   }
 
-  // Tải tệp lên dạng phân mảnh (Chunked Upload - không giới hạn dung lượng)
+  // ==========================================
+  // 5. Tải tệp lên dạng phân mảnh trực tiếp lên Telegram (Không giới hạn)
+  // ==========================================
+  let selectedTtl = 0;
   const dropzone = document.getElementById("dropzone");
   const fileInput = document.getElementById("file-input");
   const pickBtn = document.getElementById("pick-files-btn");
@@ -77,10 +389,6 @@
   const resultsEl = document.getElementById("upload-results");
   const pills = document.querySelectorAll(".ttl-pills .pill");
   const customTtlInput = document.getElementById("custom-ttl-min");
-
-  if (!dropzone || !fileInput) return;
-
-  let selectedTtl = 0;
 
   pills.forEach((pill) => {
     pill.addEventListener("click", () => {
@@ -99,36 +407,6 @@
         selectedTtl = mins * 60;
       }
     });
-  }
-
-  function escapeHtml(str) {
-    return String(str)
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;")
-      .replace(/'/g, "&#39;");
-  }
-
-  function formatBytes(bytes) {
-    const units = ["B", "KB", "MB", "GB", "TB"];
-    let val = Number(bytes) || 0;
-    let i = 0;
-    while (val >= 1024 && i < units.length - 1) {
-      val /= 1024;
-      i++;
-    }
-    return i === 0 ? `${Math.round(val)} B` : `${val.toFixed(2)} ${units[i]}`;
-  }
-
-  function formatEta(seconds) {
-    if (!isFinite(seconds) || seconds <= 0) return "";
-    if (seconds < 60) return `còn ${Math.ceil(seconds)}s`;
-    const m = Math.floor(seconds / 60);
-    const s = Math.ceil(seconds % 60);
-    if (m < 60) return `còn ${m}p ${s}s`;
-    const h = Math.floor(m / 60);
-    return `còn ${h}g ${m % 60}p`;
   }
 
   function prependRecentRow(item) {
@@ -178,16 +456,21 @@
   }
 
   function renderResult(item) {
+    if (!resultsEl) {
+      prependRecentRow(item);
+      return;
+    }
     resultsEl.hidden = false;
     const card = document.createElement("div");
     card.className = "result-card";
     const expiryLabel = item.expires_at
       ? `Hết hạn: ${new Date(item.expires_at).toLocaleString("vi-VN")}`
       : "Không hết hạn";
+    const storageTag = item.backend === "telegram" ? "Telegram Cloud" : (item.backend || "").toUpperCase();
     card.innerHTML = `
       <div class="result-top">
         <span class="result-name">${escapeHtml(item.name)}</span>
-        <span class="result-meta">${escapeHtml(item.size_human)} · ${escapeHtml(expiryLabel)}</span>
+        <span class="result-meta">${escapeHtml(item.size_human)} · ${escapeHtml(storageTag)} · ${escapeHtml(expiryLabel)}</span>
       </div>
       <div class="result-links">
         <input type="text" readonly value="${escapeHtml(item.download_url)}" aria-label="Đường dẫn tải trực tiếp">
@@ -198,6 +481,8 @@
     resultsEl.prepend(card);
     prependRecentRow(item);
   }
+
+  if (!dropzone || !fileInput) return;
 
   function sendChunkXHR(url, blob, onProgress, state) {
     return new Promise((resolve, reject) => {
@@ -243,7 +528,7 @@
       <div class="queue-head">
         <span>${escapeHtml(file.name)} (${escapeHtml(formatBytes(file.size))})</span>
         <span style="display:flex;align-items:center;gap:10px;">
-          <span class="queue-pct">Đang khởi tạo...</span>
+          <span class="queue-pct">Đang kết nối Telegram...</span>
           <button type="button" class="danger cancel-upload-btn" style="min-height:28px;min-width:28px;padding:0 8px;">Hủy</button>
         </span>
       </div>
@@ -319,14 +604,14 @@
             attempts += 1;
             if (attempts >= 3) throw chunkErr;
             pctEl.textContent = `Thử lại phân mảnh ${part}/${total_chunks} (lần ${attempts + 1})...`;
-            await new Promise((r) => setTimeout(r, 1000 * attempts));
+            await new Promise((r) => setTimeout(r, 1200 * attempts));
           }
         }
         uploadedBase = end;
       }
 
       if (state.cancelled) return;
-      pctEl.textContent = "Đang hoàn tất tệp...";
+      pctEl.textContent = "Đang lưu tệp vào Telegram...";
       barEl.style.width = "100%";
 
       const compRes = await fetch(`/api/upload/complete/${upload_id}`, {
@@ -334,13 +619,13 @@
       });
       const compData = await compRes.json().catch(() => ({}));
       if (!compRes.ok) {
-        throw new Error(compData.detail || `Không thể hoàn tất tệp (HTTP ${compRes.status})`);
+        throw new Error(compData.detail || `Không thể hoàn tất tệp trên Telegram (HTTP ${compRes.status})`);
       }
 
       cancelBtn.remove();
-      pctEl.textContent = "Hoàn tất";
+      pctEl.textContent = "Đã lưu lên Telegram";
       renderResult(compData);
-      showToast(`Tạo liên kết thành công: ${compData.name}`);
+      showToast(`Đã lưu lên Telegram: ${compData.name}`);
       setTimeout(() => itemEl.remove(), 1400);
     } catch (err) {
       if (state.cancelled || (err && err.message === "CANCELLED")) return;
@@ -348,7 +633,7 @@
         fetch(`/api/upload/${state.uploadId}`, { method: "DELETE" }).catch(() => {});
       }
       pctEl.textContent = "Thất bại";
-      errEl.textContent = (err && err.message) || "Đã xảy ra lỗi khi tải tệp lên.";
+      errEl.textContent = (err && err.message) || "Đã xảy ra lỗi khi tải tệp lên Telegram.";
       errEl.hidden = false;
     }
   }

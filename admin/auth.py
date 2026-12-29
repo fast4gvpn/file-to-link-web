@@ -13,8 +13,9 @@
 from fastapi import Request
 from fastapi.responses import RedirectResponse
 
+
 def admin_required(request: Request):
-    if not request.session.get("admin_id"):
+    if not request.session.get("admin_id") and not request.session.get("tg_account_id"):
         return RedirectResponse(
             url="/admin/login",
             status_code=303,

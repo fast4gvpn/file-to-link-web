@@ -9,12 +9,13 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     DATABASE_URL=sqlite:////app/data/filelink.db \
     ADMIN_ENABLED=true \
     WEB_UPLOAD_ENABLED=true \
-    STORAGE_BACKEND=local
+    STORAGE_BACKEND=telegram
 
 WORKDIR /app
 
 COPY requirements-web.txt requirements.txt ./
 RUN python -m pip install --no-cache-dir -r requirements-web.txt \
+    && (python -m pip install --no-cache-dir cryptg || true) \
     && if [ "$INSTALL_TELEGRAM" = "true" ]; then python -m pip install --no-cache-dir -r requirements.txt; fi
 
 RUN groupadd --gid 10001 bot && useradd --uid 10001 --gid bot --create-home bot \

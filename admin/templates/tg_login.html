@@ -1,0 +1,63 @@
+{% extends "base.html" %}
+{% set page = "tg_login" %}
+{% block title %}Đăng nhập Telegram{% endblock %}
+{% block head_extra %}
+  <script defer src="/static/js/web.js?v=6"></script>
+{% endblock %}
+{% block content %}
+  <section class="panel tg-login-card">
+    <div class="mode-badges">
+      <span class="badge badge-web">TeleDrive Cloud</span>
+      <span class="badge badge-tg">Lưu trực tiếp vào Telegram</span>
+    </div>
+    <h1>Đăng nhập tài khoản Telegram</h1>
+    <p class="subtitle">Kết nối tài khoản Telegram của bạn để lưu tệp không giới hạn dung lượng vào <strong>Tin nhắn đã lưu (Saved Messages)</strong> hoặc kênh riêng tư, không tốn dung lượng máy chủ.</p>
+
+    <div id="tg-auth-error" class="auth-alert" hidden role="alert"></div>
+
+    <!-- Bước 1: Nhập API & Số điện thoại -->
+    <form id="tg-step-phone" class="tg-form">
+      {% if not has_env_api %}
+        <div class="api-help-box">
+          <strong>Lấy API_ID và API_HASH miễn phí (chỉ cần nhập 1 lần):</strong>
+          <ol>
+            <li>Mở <a href="https://my.telegram.org" target="_blank" rel="noopener">my.telegram.org</a> và đăng nhập bằng số điện thoại Telegram.</li>
+            <li>Chọn mục <strong>API development tools</strong> -> tạo ứng dụng mới (điền tên bất kỳ).</li>
+            <li>Sao chép <code>App api_id</code> và <code>App api_hash</code> dán vào bên dưới.</li>
+          </ol>
+        </div>
+        <label for="tg-api-id">API ID</label>
+        <input id="tg-api-id" type="text" inputmode="numeric" value="{{ default_api_id }}" placeholder="Ví dụ: 24567890" required>
+
+        <label for="tg-api-hash">API Hash</label>
+        <input id="tg-api-hash" type="text" placeholder="Ví dụ: 0123456789abcdef0123456789abcdef" required>
+      {% else %}
+        <p class="hint">Máy chủ đã cấu hình sẵn <code>API_ID</code> và <code>API_HASH</code>. Bạn chỉ cần nhập số điện thoại để đăng nhập.</p>
+      {% endif %}
+
+      <label for="tg-phone">Số điện thoại Telegram (kèm mã quốc gia)</label>
+      <input id="tg-phone" type="tel" autocomplete="tel" placeholder="+84912345678" required>
+
+      <button type="submit" id="btn-send-code" class="primary btn-lg">Gửi mã xác thực Telegram</button>
+    </form>
+
+    <!-- Bước 2: Nhập mã OTP -->
+    <form id="tg-step-code" class="tg-form" hidden>
+      <p class="hint">Telegram đã gửi mã xác thực 5 chữ số vào ứng dụng Telegram của bạn.</p>
+      <label for="tg-code">Mã xác thực (OTP)</label>
+      <input id="tg-code" type="text" inputmode="numeric" autocomplete="one-time-code" placeholder="Nhập mã 5 số..." required>
+      <div class="form-row-actions">
+        <button type="submit" id="btn-verify-code" class="primary btn-lg">Xác nhận đăng nhập</button>
+        <button type="button" id="btn-back-phone" class="btn-outline">Nhập lại số</button>
+      </div>
+    </form>
+
+    <!-- Bước 3: Nhập mật khẩu 2FA (nếu tài khoản có bật) -->
+    <form id="tg-step-2fa" class="tg-form" hidden>
+      <p class="hint">Tài khoản Telegram này đang bật bảo mật 2 lớp (2FA). Vui lòng nhập mật khẩu đám mây của bạn.</p>
+      <label for="tg-2fa">Mật khẩu xác thực 2 bước (2FA)</label>
+      <input id="tg-2fa" type="password" autocomplete="current-password" placeholder="Nhập mật khẩu 2FA..." required>
+      <button type="submit" id="btn-verify-2fa" class="primary btn-lg">Hoàn tất đăng nhập</button>
+    </form>
+  </section>
+{% endblock %}

@@ -57,11 +57,11 @@ _RAW_BOT_TOKEN = (os.getenv("BOT_TOKEN") or "").strip()
 _PLACEHOLDER_HASHES = {"", "your_api_hash", "changeme"}
 _PLACEHOLDER_TOKENS = {"", "your_bot_token", "changeme"}
 
-API_ID: Optional[int] = int(_RAW_API_ID) if _RAW_API_ID.isdigit() else None
+API_ID: Optional[int] = int(_RAW_API_ID) if (_RAW_API_ID.isdigit() and _RAW_API_ID != "123456") else None
 API_HASH: Optional[str] = None if _RAW_API_HASH.lower() in _PLACEHOLDER_HASHES else _RAW_API_HASH
 BOT_TOKEN: Optional[str] = None if _RAW_BOT_TOKEN.lower() in _PLACEHOLDER_TOKENS else _RAW_BOT_TOKEN
 
-TELEGRAM_ENABLED: bool = bool(API_ID and API_HASH and BOT_TOKEN and _RAW_API_ID != "123456")
+TELEGRAM_ENABLED: bool = bool(API_ID and API_HASH and BOT_TOKEN)
 
 _RAW_SITE_NAME = (os.getenv("SITE_NAME") or "").strip()
 SITE_NAME = (
@@ -70,6 +70,7 @@ SITE_NAME = (
     else _RAW_SITE_NAME
 )
 WEB_UPLOAD_ENABLED = str2bool(os.getenv("WEB_UPLOAD_ENABLED", "true"))
+REQUIRE_TG_LOGIN = str2bool(os.getenv("REQUIRE_TG_LOGIN", "true"))
 
 BASE_URL = normalize_base_url(
     os.getenv("BASE_URL")
@@ -96,7 +97,6 @@ ALLOWED_USER_IDS = (
 
 ADMIN_ENABLED = str2bool(os.getenv("ADMIN_ENABLED", "true"))
 
-# Unlimited uploads by default. Only enforce MAX_FILE_MB if ENFORCE_MAX_FILE_MB=true.
 ENFORCE_MAX_FILE_MB = str2bool(os.getenv("ENFORCE_MAX_FILE_MB", "false"))
 _RAW_MAX_FILE_MB = env_int("MAX_FILE_MB", 0)
 MAX_FILE_MB: Optional[int] = (
@@ -107,15 +107,16 @@ MAX_CONCURRENT_TRANSFERS = env_int("MAX_CONCURRENT_TRANSFERS", 5)
 MAX_PENDING_UPLOADS = env_int("MAX_PENDING_UPLOADS", 20)
 MIN_FREE_DISK_MB = env_int("MIN_FREE_DISK_MB", 0)
 
-STORAGE_BACKEND = (os.getenv("STORAGE_BACKEND") or "local").strip()
+# Default to telegram cloud storage when logged in; supports telegram | local | s3
+STORAGE_BACKEND = (os.getenv("STORAGE_BACKEND") or "telegram").strip().lower()
 
 AWS_ENDPOINT_URL = os.getenv("AWS_ENDPOINT_URL") or None
 AWS_S3_BUCKET_NAME = os.getenv("AWS_S3_BUCKET_NAME")
 AWS_DEFAULT_REGION = os.getenv("AWS_DEFAULT_REGION") or "auto"
 AWS_S3_ADDRESSING_STYLE = os.getenv("AWS_S3_ADDRESSING_STYLE") or "auto"
 
-if STORAGE_BACKEND not in {"local", "s3"}:
-    raise RuntimeError("STORAGE_BACKEND must be local or s3")
+if STORAGE_BACKEND not in {"telegram", "local", "s3"}:
+    raise RuntimeError("STORAGE_BACKEND must be telegram, local, or s3")
 if STORAGE_BACKEND == "s3":
     bucket = require("AWS_S3_BUCKET_NAME")
     if AWS_S3_ADDRESSING_STYLE not in {"auto", "virtual", "path"}:
@@ -141,4 +142,4 @@ def session_key(value: Optional[str]) -> str:
     return secrets.token_urlsafe(32)
 
 
-SESSION_SECRET = session_key(os.getenv("SESSION_SECRET")) if ADMIN_ENABLED else None
+SESSION_SECRET = session_key(os.getenv("SESSION_SECRET"))

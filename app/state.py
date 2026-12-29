@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Optional
 
 from admin.settings_store import get_setting
+from app.tg_storage import tg_drive
 from cache.redis import redis_client
 from config import (
     AWS_DEFAULT_REGION,
@@ -48,8 +49,11 @@ if STORAGE_BACKEND == "s3":
     )
 
 
-def remove_object(path: str, multipart_id: Optional[str] = None):
-    if STORAGE_BACKEND == "local":
+def remove_object(path: str, multipart_id: Optional[str] = None, backend: Optional[str] = None):
+    effective = backend or STORAGE_BACKEND
+    if effective == "telegram":
+        return
+    if effective == "local":
         target = Path(path)
         if target.parent.resolve() != UPLOAD_DIR:
             raise ValueError("Unexpected local storage path")
@@ -59,22 +63,26 @@ def remove_object(path: str, multipart_id: Optional[str] = None):
 
         if not re.fullmatch(r"(?:(?:[0-9]+|u-[0-9a-fA-F]{32})/[0-9a-fA-F]{32}|[^/\\]+)", path) or path in {".", ".."}:
             raise ValueError("Unexpected bucket key")
-        if multipart_id:
+        if multipart_id and s3 is not None:
             try:
                 s3.abort_multipart_upload(Bucket=AWS_S3_BUCKET_NAME, Key=path, UploadId=multipart_id)
             except ClientError as exc:
                 if exc.response["Error"]["Code"] != "NoSuchUpload":
                     raise
-        s3.delete_object(Bucket=AWS_S3_BUCKET_NAME, Key=path)
+        if s3 is not None:
+            s3.delete_object(Bucket=AWS_S3_BUCKET_NAME, Key=path)
 
 
-async def purge(file_id: str, path: str):
-    await asyncio.to_thread(remove_object, path)
+async def purge(file_id: str, path: str, backend: Optional[str] = None):
+    effective = backend or STORAGE_BACKEND
+    if effective == "telegram":
+        await tg_drive.delete_manifest(path)
+    else:
+        await asyncio.to_thread(remove_object, path, None, effective)
+
     await Database.pool.execute(
-        "DELETE FROM files WHERE file_id=$1 AND path=$2 AND storage_target=$3 AND expires_at <= NOW()",
+        "DELETE FROM files WHERE file_id=$1 AND expires_at <= NOW()",
         file_id,
-        path,
-        STORAGE_TARGET,
     )
     try:
         await redis_client.delete(f"file:{file_id}")
@@ -85,14 +93,13 @@ async def purge(file_id: str, path: str):
 async def cleanup_once():
     enabled = await get_setting("cleanup_enabled", "true") == "true"
     rows = await Database.pool.fetch(
-        """SELECT file_id, path FROM files
-           WHERE expires_at IS NOT NULL AND expires_at <= NOW() AND ($1 OR delete_pending) AND storage_target=$2""",
+        """SELECT file_id, path, backend FROM files
+           WHERE expires_at IS NOT NULL AND expires_at <= NOW() AND ($1 OR delete_pending)""",
         enabled,
-        STORAGE_TARGET,
     )
     for row in rows:
         try:
-            await purge(row["file_id"], row["path"])
+            await purge(row["file_id"], row["path"], row.get("backend"))
         except Exception:
             log.exception("Will retry deletion of %s", row["file_id"])
 
@@ -120,13 +127,13 @@ def clean_temp_files():
 async def discard_pending(file_id: str) -> bool:
     async with Database.pool.acquire() as conn, conn.transaction():
         row = await conn.fetchrow(
-            "DELETE FROM pending_uploads WHERE file_id=$1 AND storage_target=$2 RETURNING path, multipart_id",
+            "DELETE FROM pending_uploads WHERE file_id=$1 AND storage_target=$2 RETURNING path, multipart_id, backend",
             file_id,
             STORAGE_TARGET,
         )
         if row is None:
             return False
-        await asyncio.to_thread(remove_object, row["path"], row["multipart_id"])
+        await asyncio.to_thread(remove_object, row["path"], row["multipart_id"], row.get("backend"))
         return True
 
 

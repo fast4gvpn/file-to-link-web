@@ -26,7 +26,7 @@ from app.client_ip import client_ip
 from app.state import purge
 from cache.redis import limited
 from config import SITE_NAME
-from db.database import STORAGE_TARGET, Database
+from db.database import Database
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -87,9 +87,8 @@ async def settings_page(
           COALESCE(SUM(file_size), 0) AS used_bytes,
           COUNT(*) AS total_files,
           COALESCE(MAX(file_size), 0) AS largest_file
-        FROM files WHERE storage_target=$1
-        """,
-        STORAGE_TARGET,
+        FROM files
+        """
     )
 
     cleanup = await get_setting("cleanup_enabled", "true")
@@ -143,54 +142,49 @@ async def dashboard(
           COUNT(*) FILTER (
             WHERE expires_at IS NULL OR expires_at > NOW()
           ) AS active_files
-        FROM files WHERE storage_target=$1
-        """,
-        STORAGE_TARGET,
+        FROM files
+        """
     )
 
     files = await Database.pool.fetch(
         """
-        SELECT file_id, name, downloads, expires_at,
+        SELECT file_id, name, downloads, backend, expires_at,
                (expires_at IS NOT NULL AND expires_at <= NOW()) AS expired
         FROM files
-        WHERE LOWER(name) LIKE LOWER($1) AND storage_target=$2
+        WHERE LOWER(name) LIKE LOWER($1)
         ORDER BY created_at DESC
         LIMIT 50
         """,
         f"%{q or ''}%",
-        STORAGE_TARGET,
     )
 
     top_files = await Database.pool.fetch(
         """
         SELECT name, downloads
-        FROM files WHERE storage_target=$1
+        FROM files
         ORDER BY downloads DESC
         LIMIT 5
-        """,
-        STORAGE_TARGET,
+        """
     )
 
     recent_files = await Database.pool.fetch(
         """
         SELECT name, created_at
-        FROM files WHERE storage_target=$1
+        FROM files
         ORDER BY created_at DESC
         LIMIT 5
-        """,
-        STORAGE_TARGET,
+        """
     )
 
     expiring_files = await Database.pool.fetch(
         """
         SELECT name, expires_at
         FROM files
-        WHERE storage_target=$1 AND expires_at IS NOT NULL
+        WHERE expires_at IS NOT NULL
           AND expires_at > NOW()
         ORDER BY expires_at ASC
         LIMIT 5
-        """,
-        STORAGE_TARGET,
+        """
     )
 
     return templates.TemplateResponse(
@@ -215,13 +209,12 @@ async def delete_file(file_id: str, auth=Depends(admin_required)):
         return auth
 
     row = await Database.pool.fetchrow(
-        "UPDATE files SET expires_at=NOW(), delete_pending=TRUE WHERE file_id=$1 AND storage_target=$2 RETURNING path",
+        "UPDATE files SET expires_at=NOW(), delete_pending=TRUE WHERE file_id=$1 RETURNING path, backend",
         file_id,
-        STORAGE_TARGET,
     )
     if row:
         try:
-            await purge(file_id, row["path"])
+            await purge(file_id, row["path"], row.get("backend"))
         except Exception as exc:
             logging.exception("Admin deletion pending")
             raise HTTPException(503, "Đã vô hiệu hóa liên kết. Hệ thống sẽ tự thử xóa tệp trên kho lưu trữ lại sau.") from exc
@@ -235,9 +228,8 @@ async def disable_file(file_id: str, auth=Depends(admin_required)):
         return auth
 
     await Database.pool.execute(
-        "UPDATE files SET expires_at = NOW() WHERE file_id=$1 AND storage_target=$2",
+        "UPDATE files SET expires_at = NOW() WHERE file_id=$1",
         file_id,
-        STORAGE_TARGET,
     )
 
     return RedirectResponse("/admin/", status_code=303)

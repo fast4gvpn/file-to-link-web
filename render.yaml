@@ -9,6 +9,8 @@ services:
         value: TeleDrive
       - key: WEB_UPLOAD_ENABLED
         value: "true"
+      - key: REQUIRE_TG_LOGIN
+        value: "true"
       - key: ADMIN_ENABLED
         value: "true"
       - key: ADMIN_EMAIL
@@ -18,7 +20,7 @@ services:
       - key: SESSION_SECRET
         generateValue: true
       - key: STORAGE_BACKEND
-        value: local
+        value: telegram
       - key: ENFORCE_MAX_FILE_MB
         value: "false"
       - key: MAX_FILE_MB

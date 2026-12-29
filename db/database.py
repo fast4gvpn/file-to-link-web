@@ -24,7 +24,7 @@ from typing import Any, Optional
 from config import AWS_ENDPOINT_URL, AWS_S3_BUCKET_NAME, DATABASE_URL, DB_BACKEND, STORAGE_BACKEND
 
 DATETIME_COLUMNS = {"expires_at", "created_at", "started_at"}
-BOOL_COLUMNS = {"expired", "delete_pending"}
+BOOL_COLUMNS = {"expired", "delete_pending", "is_active"}
 
 CREATE_FILES_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS files (
@@ -66,6 +66,23 @@ CREATE TABLE IF NOT EXISTS admins (
     email TEXT UNIQUE NOT NULL,
     password_hash TEXT NOT NULL,
     created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+);
+"""
+
+CREATE_TG_ACCOUNTS_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS tg_accounts (
+    id SERIAL PRIMARY KEY,
+    phone TEXT NOT NULL,
+    user_id BIGINT UNIQUE NOT NULL,
+    username TEXT NOT NULL DEFAULT '',
+    first_name TEXT NOT NULL DEFAULT '',
+    api_id INTEGER NOT NULL,
+    api_hash TEXT NOT NULL,
+    session_string TEXT NOT NULL,
+    storage_chat_id TEXT NOT NULL DEFAULT 'me',
+    storage_chat_title TEXT NOT NULL DEFAULT 'Tin nhắn đã lưu (Saved Messages)',
+    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 """
 
@@ -113,6 +130,21 @@ CREATE TABLE IF NOT EXISTS admins (
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now'))
 );
 
+CREATE TABLE IF NOT EXISTS tg_accounts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    phone TEXT NOT NULL,
+    user_id INTEGER UNIQUE NOT NULL,
+    username TEXT NOT NULL DEFAULT '',
+    first_name TEXT NOT NULL DEFAULT '',
+    api_id INTEGER NOT NULL,
+    api_hash TEXT NOT NULL,
+    session_string TEXT NOT NULL,
+    storage_chat_id TEXT NOT NULL DEFAULT 'me',
+    storage_chat_title TEXT NOT NULL DEFAULT 'Tin nhắn đã lưu (Saved Messages)',
+    is_active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now'))
+);
+
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -129,6 +161,8 @@ INSERT OR IGNORE INTO settings (key, value) VALUES
 
 
 def storage_identity() -> str:
+    if STORAGE_BACKEND == "telegram":
+        return "telegram:mtproto"
     target = (
         str(Path("uploads").resolve())
         if STORAGE_BACKEND == "local"
@@ -348,6 +382,7 @@ class Database:
         async with cls.pool.acquire() as conn, conn.transaction():
             await conn.execute(CREATE_FILES_TABLE_SQL)
             await conn.execute(CREATE_ADMINS_TABLE_SQL)
+            await conn.execute(CREATE_TG_ACCOUNTS_TABLE_SQL)
             await conn.execute(CREATE_SETTINGS_TABLE_SQL)
             await conn.execute(INSERT_DEFAULT_SETTINGS_SQL)
             await migrate_storage(conn)

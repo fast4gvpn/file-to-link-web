@@ -1,8 +1,8 @@
 {% extends "base.html" %}
 {% set page = "home" %}
-{% block title %}Chia sẻ tệp tốc độ cao{% endblock %}
+{% block title %}Kho lưu trữ đám mây Telegram{% endblock %}
 {% block head_extra %}
-  <script defer src="/static/js/web.js?v=5"></script>
+  <script defer src="/static/js/web.js?v=6"></script>
 {% endblock %}
 {% block content %}
   <div class="overview hero-overview">
@@ -10,71 +10,111 @@
       <div class="mode-badges">
         <span class="badge badge-web">TeleDrive</span>
         <span class="badge badge-tg">Không giới hạn dung lượng</span>
-        {% if telegram_enabled %}
-          <span class="badge badge-tg">Đã kết nối Bot Telegram</span>
+        {% if tg_account %}
+          <span class="badge badge-tg">Đã kết nối Telegram: {{ tg_account.first_name }}{% if tg_account.username %} (@{{ tg_account.username }}){% endif %}</span>
         {% else %}
-          <span class="badge badge-muted">Chế độ Web độc lập</span>
+          <span class="badge badge-muted">Chưa đăng nhập Telegram</span>
         {% endif %}
-        <span class="badge badge-muted">Lưu trữ: {{ 'Đám mây S3/R2' if storage_backend == 's3' else 'Máy chủ cục bộ' }}</span>
       </div>
-      <h1>Lưu trữ &amp; chia sẻ tệp không giới hạn</h1>
-      <p class="subtitle">Tải lên tài liệu, ảnh, video hoặc tệp dung lượng lớn để nhận ngay liên kết tải trực tiếp tốc độ cao (hỗ trợ tải phân mảnh &amp; tiếp tục tải).</p>
+      <h1>Kho lưu trữ &amp; chia sẻ tệp qua Telegram</h1>
+      <p class="subtitle">Tệp tải lên được đẩy trực tiếp vào tài khoản Telegram của bạn (tự động tách nhiều phần nếu &gt; 1.5 GB), không tốn ổ cứng máy chủ, chia sẻ link tải tốc độ cao cho mọi người.</p>
     </div>
     <dl class="numbers">
-      <div><dt>Tệp hoạt động</dt><dd id="stat-active">{{ stats.active_files if stats else 0 }}</dd></div>
+      <div><dt>Tệp chia sẻ</dt><dd id="stat-active">{{ stats.active_files if stats else 0 }}</dd></div>
       <div><dt>Lượt tải</dt><dd id="stat-downloads">{{ stats.total_downloads if stats else 0 }}</dd></div>
-      <div><dt>Dung lượng</dt><dd>{{ used_human }}</dd></div>
+      <div><dt>Tổng dung lượng</dt><dd>{{ used_human }}</dd></div>
     </dl>
   </div>
 
-  {% if web_upload_enabled %}
-  <section class="panel upload-panel" aria-label="Tải tệp lên">
-    <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Chọn hoặc kéo thả tệp để tải lên">
-      <input type="file" id="file-input" multiple hidden>
-      <div class="dropzone-icon" aria-hidden="true">
-        <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
-          <polyline points="17 8 12 3 7 8"/>
-          <line x1="12" y1="3" x2="12" y2="15"/>
-        </svg>
+  {% if tg_account %}
+    <!-- Thanh trạng thái tài khoản Telegram & chọn kênh lưu trữ -->
+    <section class="panel tg-account-bar" aria-label="Cấu hình kho lưu trữ Telegram">
+      <div class="tg-account-info">
+        <div>
+          <span class="hint">Kho lưu trữ hiện tại trên Telegram:</span>
+          <strong id="current-storage-title">{{ tg_account.storage_chat_title }}</strong>
+        </div>
+        <div class="tg-account-actions">
+          <select id="storage-target-select" aria-label="Chọn kênh hoặc nhóm lưu trữ" hidden></select>
+          <button type="button" id="btn-load-dialogs" class="btn-outline">Đổi kênh lưu trữ</button>
+          <button type="button" id="btn-tg-logout" class="danger">Đăng xuất Telegram</button>
+        </div>
       </div>
-      <h2>Kéo thả tệp vào đây hoặc bấm để chọn tệp</h2>
-      <p class="hint">
-        Hỗ trợ mọi định dạng (video, ảnh, âm thanh, ZIP, ISO, APK, PDF...) —
-        {% if max_file_mb %}
-          Tối đa <strong>{{ max_file_mb }} MB</strong> / tệp
-        {% else %}
-          <strong>Không giới hạn dung lượng</strong> (tự động chia nhỏ phân mảnh 8 MB để tải ổn định)
-        {% endif %}
+    </section>
+
+    <!-- Khung tải tệp lên thẳng Telegram -->
+    <section class="panel upload-panel" aria-label="Tải tệp lên Telegram">
+      <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Chọn hoặc kéo thả tệp để tải lên Telegram">
+        <input type="file" id="file-input" multiple hidden>
+        <div class="dropzone-icon" aria-hidden="true">
+          <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+            <polyline points="17 8 12 3 7 8"/>
+            <line x1="12" y1="3" x2="12" y2="15"/>
+          </svg>
+        </div>
+        <h2>Kéo thả tệp vào đây để lưu thẳng lên Telegram</h2>
+        <p class="hint">
+          <strong>Không giới hạn dung lượng</strong> — Tệp được stream trực tiếp từng phân mảnh 8 MB lên Telegram (0 MB ổ đĩa server, tự chia nhiều tin nhắn nếu lớn hơn 1.5 GB).
+        </p>
+        <button type="button" id="pick-files-btn" class="primary">Chọn tệp từ thiết bị</button>
+      </div>
+
+      <div class="ttl-bar">
+        <span class="ttl-label">Thời gian hết hạn link:</span>
+        <div class="ttl-pills" role="radiogroup" aria-label="Chọn thời gian hết hạn">
+          <button type="button" class="pill is-active" data-ttl="0">Không hết hạn</button>
+          <button type="button" class="pill" data-ttl="1800">30 phút</button>
+          <button type="button" class="pill" data-ttl="7200">2 giờ</button>
+          <button type="button" class="pill" data-ttl="86400">1 ngày</button>
+          <button type="button" class="pill" data-ttl="604800">7 ngày</button>
+        </div>
+        <div class="ttl-custom">
+          <label for="custom-ttl-min">Tùy chỉnh (phút):</label>
+          <input type="number" id="custom-ttl-min" min="0" max="525600" placeholder="0 = vĩnh viễn">
+        </div>
+      </div>
+
+      <div id="upload-queue" class="upload-queue" hidden></div>
+      <div id="upload-results" class="upload-results" hidden></div>
+    </section>
+
+    <!-- Nhập nhanh tệp đã có sẵn trong Telegram -->
+    <section class="panel library tg-browser-section" aria-label="Tệp có sẵn trên Telegram">
+      <div class="section-head">
+        <div>
+          <h2>Tệp có sẵn trong Telegram của bạn</h2>
+          <p class="hint">Lấy trực tiếp các tệp bạn đã gửi vào <strong>{{ tg_account.storage_chat_title }}</strong> để tạo link chia sẻ ngay mà không cần tải lên lại.</p>
+        </div>
+        <button type="button" id="btn-load-tg-files" class="primary">Tải danh sách từ Telegram</button>
+      </div>
+      <div id="tg-files-wrap">
+        <p class="empty">Bấm nút "Tải danh sách từ Telegram" để duyệt các tệp đang có trong kênh/Tin nhắn đã lưu của bạn.</p>
+      </div>
+    </section>
+  {% else %}
+    <!-- Màn hình mời đăng nhập Telegram -->
+    <section class="panel login-cta-panel">
+      <h2>Đăng nhập tài khoản Telegram để bắt đầu tải tệp lên</h2>
+      <p class="subtitle">
+        TeleDrive lưu toàn bộ tệp trực tiếp vào <strong>Tin nhắn đã lưu (Saved Messages)</strong> hoặc kênh riêng tư trong tài khoản Telegram của chính bạn — miễn phí dung lượng không giới hạn, tải tệp nhiều GB không cần ổ cứng server.
       </p>
-      <button type="button" id="pick-files-btn" class="primary">Chọn tệp từ thiết bị</button>
-    </div>
-
-    <div class="ttl-bar">
-      <span class="ttl-label">Thời gian hết hạn:</span>
-      <div class="ttl-pills" role="radiogroup" aria-label="Chọn thời gian hết hạn">
-        <button type="button" class="pill is-active" data-ttl="0">Không hết hạn</button>
-        <button type="button" class="pill" data-ttl="1800">30 phút</button>
-        <button type="button" class="pill" data-ttl="7200">2 giờ</button>
-        <button type="button" class="pill" data-ttl="86400">1 ngày</button>
-        <button type="button" class="pill" data-ttl="604800">7 ngày</button>
+      <p class="hint">Người nhận liên kết chia sẻ (<code>/f/...</code> và <code>/file/...</code>) <strong>không cần đăng nhập</strong> vẫn xem trước và tải về bình thường.</p>
+      <div class="share-actions" style="margin-top: 18px;">
+        <a href="/login" class="primary btn-lg">Đăng nhập bằng tài khoản Telegram</a>
+        {% if admin_enabled %}
+          <a href="/admin/" class="btn-outline btn-lg">Đăng nhập quản trị viên</a>
+        {% endif %}
       </div>
-      <div class="ttl-custom">
-        <label for="custom-ttl-min">Tùy chỉnh (phút):</label>
-        <input type="number" id="custom-ttl-min" min="0" max="525600" placeholder="0 = vĩnh viễn">
-      </div>
-    </div>
-
-    <div id="upload-queue" class="upload-queue" hidden></div>
-    <div id="upload-results" class="upload-results" hidden></div>
-  </section>
+    </section>
   {% endif %}
 
-  <section class="panel library recent-section" aria-label="Tệp vừa tạo gần đây">
+  {% if recent_files or tg_account %}
+  <section class="panel library recent-section" aria-label="Liên kết đang chia sẻ">
     <div class="section-head">
       <div>
         <h2>Liên kết đang hoạt động gần đây</h2>
-        <p class="hint">Bấm vào tên tệp để xem trang chia sẻ &amp; phát trực tiếp, hoặc sao chép nhanh link tải.</p>
+        <p class="hint">Bấm vào tên tệp để mở trang chia sẻ &amp; xem trước trực tiếp, hoặc sao chép nhanh link tải.</p>
       </div>
       {% if admin_enabled %}
         <a href="/admin/" class="btn-outline">Mở trang quản trị</a>
@@ -115,8 +155,9 @@
           </tbody>
         </table>
       {% else %}
-        <p class="empty" id="recent-empty">Chưa có tệp nào. Hãy kéo thả tệp ở khung phía trên để tạo liên kết chia sẻ đầu tiên.</p>
+        <p class="empty" id="recent-empty">Chưa có tệp chia sẻ nào. Hãy kéo thả tệp ở khung phía trên để lưu lên Telegram và tạo link đầu tiên.</p>
       {% endif %}
     </div>
   </section>
+  {% endif %}
 {% endblock %}
