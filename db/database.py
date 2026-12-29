@@ -350,32 +350,82 @@ async def migrate_storage(conn):
     )
 
 
+def _sanitize_postgres_dsn(dsn: str) -> tuple[str, Optional[str]]:
+    """Strip unsupported query params (e.g. Neon's channel_binding) for asyncpg."""
+    from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+    parts = urlsplit(dsn)
+    ssl_mode = None
+    kept = []
+    for k, v in parse_qsl(parts.query, keep_blank_values=True):
+        kl = k.lower()
+        if kl == "channel_binding":
+            continue
+        if kl == "sslmode":
+            ssl_mode = v.lower()
+            continue
+        kept.append((k, v))
+    clean = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(kept), parts.fragment))
+    return clean, ssl_mode
+
+
 class Database:
     pool: Any = None
+    active_backend: str = DB_BACKEND
+
+    @classmethod
+    def _sqlite_fallback_path(cls) -> Path:
+        raw_path = DATABASE_URL
+        if raw_path.startswith("sqlite:///"):
+            raw_path = raw_path[len("sqlite:///") :]
+        elif raw_path.startswith("sqlite://"):
+            raw_path = raw_path[len("sqlite://") :]
+        elif raw_path.startswith(("postgresql://", "postgres://")):
+            raw_path = "/app/data/filelink.db" if Path("/app/data").exists() else "data/filelink.db"
+        return Path(raw_path).resolve()
 
     @classmethod
     async def connect(cls):
-        if DB_BACKEND == "postgres":
-            import asyncpg
+        is_placeholder = any(
+            marker in DATABASE_URL
+            for marker in ("ep-xxx.aws.neon.tech", "user:password@")
+        )
+        if DB_BACKEND == "postgres" and not is_placeholder:
+            try:
+                import asyncpg
 
-            cls.pool = await asyncpg.create_pool(
-                DATABASE_URL,
-                min_size=1,
-                max_size=10,
-                command_timeout=60,
-                server_settings={"timezone": "UTC"},
+                clean_dsn, ssl_mode = _sanitize_postgres_dsn(DATABASE_URL)
+                connect_kwargs: dict[str, Any] = {
+                    "min_size": 1,
+                    "max_size": 10,
+                    "command_timeout": 60,
+                    "server_settings": {"timezone": "UTC"},
+                }
+                if ssl_mode in {"require", "verify-ca", "verify-full"}:
+                    connect_kwargs["ssl"] = "require"
+
+                cls.pool = await asyncpg.create_pool(clean_dsn, **connect_kwargs)
+                await cls._init_postgres_schema()
+                cls.active_backend = "postgres"
+                print("PostgreSQL connected & schema ensured")
+                return
+            except Exception as exc:
+                print(
+                    f"WARNING: Could not connect to PostgreSQL ({exc}). "
+                    "Falling back to local SQLite so TeleDrive stays online. "
+                    "Check DATABASE_URL in your environment variables."
+                )
+
+        if is_placeholder:
+            print(
+                "WARNING: DATABASE_URL is still using an example placeholder (ep-xxx / user:password). "
+                "Falling back to local SQLite. Replace DATABASE_URL with your real Neon PostgreSQL URL."
             )
-            await cls._init_postgres_schema()
-            print("PostgreSQL connected & schema ensured")
-        else:
-            raw_path = DATABASE_URL
-            if raw_path.startswith("sqlite:///"):
-                raw_path = raw_path[len("sqlite:///") :]
-            elif raw_path.startswith("sqlite://"):
-                raw_path = raw_path[len("sqlite://") :]
-            db_path = Path(raw_path).resolve()
-            cls.pool = SQLitePool(db_path)
-            print(f"SQLite connected & schema ensured ({db_path})")
+
+        db_path = cls._sqlite_fallback_path()
+        cls.pool = SQLitePool(db_path)
+        cls.active_backend = "sqlite"
+        print(f"SQLite connected & schema ensured ({db_path})")
 
     @classmethod
     async def _init_postgres_schema(cls):

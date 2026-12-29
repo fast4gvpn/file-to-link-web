@@ -121,7 +121,7 @@ async def health():
         "site": SITE_NAME,
         "storage": STORAGE_BACKEND,
         "telegram_logged_in": bool(acc),
-        "database": DB_BACKEND,
+        "database": Database.active_backend,
         "cache": REDIS_BACKEND,
     }
 
